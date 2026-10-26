@@ -188,6 +188,8 @@
   }
   #root {
     min-height: 100vh;
+    /* 给 .app-shell 留出画描边/阴影的透明天井(见下方 .app-shell) */
+    padding: 6px;
   }
   /* 可点击控件统一小手光标（禁用态保持默认禁用样式） */
   button:not(:disabled),
@@ -208,14 +210,25 @@
   }
 }
 
-/* 应用外壳:窗口透明后由这一层画出圆角矩形(10px,略小于主内容区的 12px) */
+/* 应用外壳:窗口透明后由这一层画出圆角矩形(10px,略小于主内容区的 12px)。
+   四周 6px 透明天井(见 #root 的 padding)用来画 1px 浅灰描边 + 柔和外阴影,
+   否则窗口贴在同底色桌面上会没有边界、和别的应用分不清 */
 .app-shell {
+  height: calc(100vh - 12px);
   border-radius: 10px;
+  border: 1px solid #E1E6EE;
+  box-shadow: 0 1px 3px rgba(26, 31, 54, 0.10), 0 10px 26px -10px rgba(26, 31, 54, 0.24);
   overflow: hidden;
 }
-/* 最大化时铺满屏幕,保留圆角会在四角露出桌面 */
+/* 最大化时铺满屏幕:圆角/天井/描边/阴影全部去掉,否则四角与四周会露出桌面 */
+html[data-window-maximized] #root {
+  padding: 0;
+}
 html[data-window-maximized] .app-shell {
+  height: 100vh;
   border-radius: 0;
+  border-color: transparent;
+  box-shadow: none;
 }
 
 /* 主题切换:以切换按钮为圆心的圆形扩散揭示(View Transitions API;不支持/减少动态时无此动画) */
