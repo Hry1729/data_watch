@@ -48,7 +48,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { ChartTipCard, CountChip, CTRL, DANGER_BTN, HEAD_ROW, ICON_BTN, LegendPill, OUTLINE_BTN, PRIMARY_BTN, SegTabs, SERIES_COLORS, TABLE_FRAME, TABLE_TEXT, TD, TH } from "@/components/DevicePageUi";
 import { useAuth } from "@/contexts/AuthContext";
-import { useBackendQuery } from "@/hooks/useBackendQuery";
+import { DIRECTORY_REFRESH_INTERVAL_MS, useBackendQuery } from "@/hooks/useBackendQuery";
 import { useRealtimeWebSocket } from "@/hooks/useRealtimeWebSocket";
 import { monitorClient } from "@/lib/monitor-client";
 import { useDevicePicker } from "@/hooks/useDevicePicker";
@@ -351,7 +351,10 @@ export default function RealtimeMonitorPage() {
       : Promise.resolve([]),
     [selectedDevice?.deviceCode],
   );
-  const pointGroups = useBackendQuery(loadPointGroups, { enabled: Boolean(selectedDevice?.deviceCode) });
+  const pointGroups = useBackendQuery(loadPointGroups, {
+    enabled: Boolean(selectedDevice?.deviceCode),
+    intervalMs: DIRECTORY_REFRESH_INTERVAL_MS,
+  });
 
   useEffect(() => {
     if (!requestedDeviceId && selectedDeviceId) setSearchParams({ deviceId: String(selectedDeviceId) }, { replace: true });
@@ -369,7 +372,10 @@ export default function RealtimeMonitorPage() {
     (backendToken: string, signal: AbortSignal) => monitorClient.realtimeInit(backendToken, selectedDeviceId, selectedGroupCode, signal),
     [selectedDeviceId, selectedGroupCode],
   );
-  const realtime = useBackendQuery(loadRealtime, { enabled: selectedDeviceId > 0 });
+  const realtime = useBackendQuery(loadRealtime, {
+    enabled: selectedDeviceId > 0,
+    intervalMs: DIRECTORY_REFRESH_INTERVAL_MS,
+  });
   const realtimeSocket = useRealtimeWebSocket({
     enabled: running,
     token,

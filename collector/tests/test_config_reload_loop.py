@@ -533,3 +533,114 @@ def test_loaded_signature_matches_version_query_signature():
     assert ConfigDBManager._signature_from_row(row) == _signature(
         config_version=3, protocol_id=2, slot=1, scan_cycle=500
     )
+
+
+class _SnapshotConfigDB:
+    """按轮次返回不同 (签名, 设备, 点位) 快照；最后一组重复。"""
+
+    def __init__(self, snapshots):
+        self._snapshots = list(snapshots)
+        self._calls = 0
+        self.app = None
+
+    async def get_device_config_versions(self):
+        index = min(self._calls, len(self._snapshots) - 1)
+        signature, _, _ = self._snapshots[index]
+        self._calls += 1
+        if self._calls >= len(self._snapshots):
+            self.app._shutdown.set()
+        return signature
+
+    async def load_devices_and_variables(self):
+        index = min(self._calls - 1, len(self._snapshots) - 1)
+        _, devices, variables = self._snapshots[index]
+        return devices, variables
+
+
+@pytest.mark.asyncio
+async def test_config_reload_adds_device_after_empty_startup(monkeypatch):
+    """启动时一台设备都没有，运行期直接插设备也能装上任务。"""
+    device = _device(device_id="NEW_PLC")
+    variables = [_variable("NEW_PLC")]
+    fake_db = _SnapshotConfigDB(
+        [
+            ({}, [], []),
+            ({"NEW_PLC": _signature()}, [device], variables),
+        ]
+    )
+    app = _make_app(fake_db, [], [])
+
+    await _run_reload_loop(monkeypatch, app)
+
+    app._add_device.assert_awaited_once_with(device, variables)
+
+
+@pytest.mark.asyncio
+async def test_config_reload_loads_points_inserted_into_empty_device(monkeypatch):
+    """空设备先装配，随后直接插点位并递增版本，下一轮加载新点位。"""
+    device = _device(config_version=1)
+    added = _variable()
+    fake_db = _SnapshotConfigDB(
+        [
+            ({"PLC001": _signature(config_version=1)}, [device], []),
+            ({"PLC001": _signature(config_version=2)}, [device], [added]),
+        ]
+    )
+    fake_db.loaded_signatures = {"PLC001": _signature(config_version=1)}
+    app = _make_app(fake_db, [device], [])
+
+    await _run_reload_loop(monkeypatch, app)
+
+    app._apply_device_variables.assert_awaited_once_with("PLC001", device, [added])
+    app._add_device.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_config_reload_applies_consecutive_point_batches(monkeypatch):
+    """同一设备连续两批点位：每批按版本变更重建点位，不重复新增设备。"""
+    device = _device()
+    first = _variable()
+    second = VariableConfig("v2", "PLC001", "DB100.DBW2", "INT", 1, True, 2)
+    third = VariableConfig("v3", "PLC001", "DB100.DBW4", "INT", 1, True, 3)
+    fake_db = _SnapshotConfigDB(
+        [
+            ({"PLC001": _signature(config_version=1)}, [device], [first]),
+            ({"PLC001": _signature(config_version=2)}, [device], [first, second]),
+            (
+                {"PLC001": _signature(config_version=3)},
+                [device],
+                [first, second, third],
+            ),
+        ]
+    )
+    fake_db.loaded_signatures = {"PLC001": _signature(config_version=1)}
+    app = _make_app(fake_db, [device], [first])
+
+    await _run_reload_loop(monkeypatch, app)
+
+    applied = [call.args[2] for call in app._apply_device_variables.await_args_list]
+    assert applied == [[first, second], [first, second, third]]
+    app._add_device.assert_not_awaited()
+    app._remove_device.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invalid_new_config_is_retried_on_next_round(monkeypatch):
+    """新点位校验失败时保留旧代际，下一轮同版本仍会重试并最终生效。"""
+    device = _device(config_version=2)
+    variables = [_variable()]
+    fake_db = _SnapshotConfigDB(
+        [
+            ({"PLC001": _signature(config_version=1)}, [device], []),
+            ({"PLC001": _signature(config_version=2)}, [device], variables),
+            ({"PLC001": _signature(config_version=2)}, [device], variables),
+        ]
+    )
+    fake_db.loaded_signatures = {"PLC001": _signature(config_version=1)}
+    app = _make_app(fake_db, [device], [])
+    app.device_manager.validate_device_config.side_effect = ["点位地址非法", ""]
+
+    await _run_reload_loop(monkeypatch, app)
+
+    assert app.device_manager.validate_device_config.call_count == 2
+    app._apply_device_variables.assert_awaited_once_with("PLC001", device, variables)

@@ -318,3 +318,22 @@ test("device form edits the primary and backup collection endpoints", async () =
   assert.match(deviceSource, /endpointBackup:\s*row\.endpointBackup/);
   assert.match(deviceTypes, /endpoint:\s*string;[\s\S]*endpointBackup\?:\s*string;/);
 });
+
+test("directory queries refresh on the shared 10s interval", async () => {
+  const hook = await readFile(new URL("../src/hooks/useBackendQuery.ts", import.meta.url), "utf8");
+  assert.match(hook, /export const DIRECTORY_REFRESH_INTERVAL_MS = 10_000;/);
+
+  const picker = await readFile(new URL("../src/hooks/useDevicePicker.ts", import.meta.url), "utf8");
+  assert.match(picker, /intervalMs = DIRECTORY_REFRESH_INTERVAL_MS/);
+  assert.match(picker, /useBackendQuery\(load, \{ enabled, intervalMs \}\)/);
+
+  for (const [file, expected] of [
+    ["DeviceManagementPage.tsx", 2], // 设备列表 + 类型目录
+    ["PointManagementPage.tsx", 2], // 类型目录 + 点位列表
+    ["RealtimeMonitorPage.tsx", 2], // 实时分组 + 实时点位初始化
+  ]) {
+    const source = await readFile(new URL(`../src/pages/${file}`, import.meta.url), "utf8");
+    const matches = source.match(/intervalMs: DIRECTORY_REFRESH_INTERVAL_MS/g) ?? [];
+    assert.equal(matches.length, expected, file);
+  }
+});

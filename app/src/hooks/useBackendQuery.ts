@@ -4,6 +4,9 @@ import { BUILD_ROLE } from "@/config/build-role";
 import { usePageRefresh } from "@/contexts/PageRefreshContext";
 import type { AppError } from "@/types";
 
+/** 目录类查询（设备/点位/实时分组）的轮询周期：直接改库后无需手动刷新。 */
+export const DIRECTORY_REFRESH_INTERVAL_MS = 10_000;
+
 export function useBackendQuery<T>(
   load: (token: string, signal: AbortSignal) => Promise<T>,
   options: { enabled?: boolean; intervalMs?: number } = {},

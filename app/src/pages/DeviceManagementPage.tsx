@@ -17,7 +17,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CTRL, DANGER_BTN, TAB_LIST, DotText, HEAD_ROW, ICON_BTN, PAGER, PAGER_BTN, PRIMARY_BTN, ROW_ICON, ROW_SELECTED, SelectedCount, SoftBadge, StatusPill, TABLE_FRAME, TABLE_TEXT, TD, TH } from "@/components/DevicePageUi";
 import { useAuth } from "@/contexts/AuthContext";
-import { useBackendQuery } from "@/hooks/useBackendQuery";
+import { DIRECTORY_REFRESH_INTERVAL_MS, useBackendQuery } from "@/hooks/useBackendQuery";
 import { backendClient } from "@/lib/backend-client";
 import { useAdaptivePageSize } from "@/hooks/useAdaptivePageSize";
 import { parseImportWorkbook } from "@/lib/import-workbook";
@@ -88,8 +88,8 @@ export default function DeviceManagementPage() {
     [],
   );
   const loadDrivers = useCallback((token: string, signal: AbortSignal) => backendClient.driverOptions(token, signal), []);
-  const devices = useBackendQuery(loadDevices);
-  const deviceCatalog = useBackendQuery(loadDeviceCatalog);
+  const devices = useBackendQuery(loadDevices, { intervalMs: DIRECTORY_REFRESH_INTERVAL_MS });
+  const deviceCatalog = useBackendQuery(loadDeviceCatalog, { intervalMs: DIRECTORY_REFRESH_INTERVAL_MS });
   const typeTabs = useMemo(() => (deviceCatalog.data ?? []).map((value) => ({ value, label: value })), [deviceCatalog.data]);
   const drivers = useBackendQuery(loadDrivers);
   const loadTypeOptions = useCallback((token: string, signal: AbortSignal) => backendClient.deviceTypeOptions(token, signal), []);
@@ -240,6 +240,7 @@ export default function DeviceManagementPage() {
           </div>
           <div className={PAGER}>
             <span>共 {devices.data?.total ?? 0} 台设备</span>
+            {devices.error && rows.length > 0 && <span className="text-destructive" title={devices.error}>刷新失败，显示上次结果</span>}
             <span className="flex-1" />
             <span>每页 {pageSize} 行</span><span className="mx-1 font-medium tabular-nums text-foreground">第 {page} / {totalPages} 页</span>
             <Button variant="outline" size="icon" className={PAGER_BTN} disabled={page === 1} onClick={() => setPage(1)} aria-label="第一页"><ChevronsLeft /></Button><Button variant="outline" size="icon" className={PAGER_BTN} disabled={page === 1} onClick={() => setPage((value) => value - 1)} aria-label="上一页"><ChevronLeft /></Button><Button variant="outline" size="icon" className={PAGER_BTN} disabled={page === totalPages} onClick={() => setPage((value) => value + 1)} aria-label="下一页"><ChevronRight /></Button><Button variant="outline" size="icon" className={PAGER_BTN} disabled={page === totalPages} onClick={() => setPage(totalPages)} aria-label="最后一页"><ChevronsRight /></Button>
