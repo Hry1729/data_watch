@@ -51,6 +51,7 @@ import { useWorktabStore } from '@/store/modules/worktab'
 import { fetchGetUserInfo } from '@/api/auth'
 import { ApiStatus } from '@/utils/http/status'
 import { isHttpError } from '@/utils/http/error'
+import { shouldLeavePasswordChangePage } from '@/utils/password-change-flow'
 import { RouteRegistry, MenuProcessor, IframeRouteManager, RoutePermissionValidator } from '../core'
 
 // 路由注册器实例
@@ -254,6 +255,11 @@ function handleLoginStatus(
   next: NavigationGuardNext
 ): boolean {
   // 已登录时，必须先完成临时密码更换；强制改密页本身例外。
+  if (shouldLeavePasswordChangePage(userStore.isLogin, userStore.mustChangePassword, to.name)) {
+    next({ path: '/', replace: true })
+    return false
+  }
+
   if (userStore.isLogin && userStore.mustChangePassword && to.name !== 'ForceChangePassword') {
     next({ name: 'ForceChangePassword', query: { redirect: to.fullPath }, replace: true })
     return false
