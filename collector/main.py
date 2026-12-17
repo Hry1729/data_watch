@@ -178,6 +178,9 @@ class CollectorApp:
             read_executor=self.plc_read_executor,
         )
         self.scheduler = TaskScheduler(metrics=self.performance_metrics)
+        self.fault_monitor = None
+        self.control_consumer = None
+        self._control_task = None
         if writer_factory is None:
             # 中心式采集：解析/分组后**直接批量写 Redis**（latest / window / Stream）。
             # 中心路径不经本地 SQLite、不做持久回放、不维护采样 receipt/session/seq、
@@ -276,6 +279,7 @@ class CollectorApp:
 
         # 4. 启动调度器
         await self.scheduler.start(self.executor.execute)
+        self._install_diagnosis_runtime()
 
         # 5. 启动外部接口采集协议（HTTP Push）
         if self.ingest_server is not None:
@@ -371,6 +375,18 @@ class CollectorApp:
 
         if self._health_task is not None:
             self._health_task.cancel()
+
+        if self.control_consumer is not None:
+            self.control_consumer.stop()
+        if self._control_task is not None:
+            self._control_task.cancel()
+            try:
+                await self._control_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Diagnosis control consumer failed before shutdown")
+            self._control_task = None
 
         # 停机：先让调度器停止新增采样，并在有界时间内收尾**已在途**的采样周期，
         # 再关闭 Redis/执行器等资源。顺序不能颠倒——否则在途采样会写不进去而丢样。
@@ -472,6 +488,42 @@ class CollectorApp:
             f"Status: devices={len(self.device_manager.devices)}, "
             f"tasks={len(self.scheduler.tasks)}"
         )
+
+    def _sync_fault_bits(self) -> None:
+        monitor = getattr(self, "fault_monitor", None)
+        if monitor is None:
+            return
+        variables = getattr(getattr(self, "config", None), "variables", []) or []
+        monitor.configure_from_configs(variables)
+
+    def _install_diagnosis_runtime(self) -> None:
+        """接上故障事件和控制通道。没有 Redis 客户端时只保留调度唤醒能力。"""
+        from collector.control_bus import RedisControlBus
+        from collector.control_consumer import ControlConsumer
+        from collector.fault_events import FaultEventMonitor
+        from collector.ondemand import read_live
+
+        redis_client = getattr(self.redis_writer, "r", None)
+        self.fault_monitor = FaultEventMonitor(redis_client)
+        self._sync_fault_bits()
+        self.executor.fault_observer = self.fault_monitor.observe_task
+        for device in self.device_manager.get_all_devices():
+            self.scheduler.mark_device_available(device.device_id)
+        if redis_client is None:
+            logger.info("Diagnosis control channel skipped: redis client unavailable")
+            return
+
+        async def _read(device_id: str, items: list, timeout_s: float | None) -> dict:
+            device = self.device_manager.get_device(device_id)
+            return await read_live(device, items, timeout_s=timeout_s)
+
+        bus = RedisControlBus(redis_client)
+        self.control_consumer = ControlConsumer(
+            bus=bus,
+            scheduler=self.scheduler,
+            read_live=_read,
+        )
+        self._control_task = asyncio.create_task(self.control_consumer.run())
 
     def stop(self) -> None:
         """触发停止"""
@@ -707,8 +759,12 @@ class CollectorApp:
         if device is None:
             return
         new_tasks = [CollectTask(device=device, scan_task=st) for st in device.scan_tasks]
+        mark = getattr(self.scheduler, "mark_device_available", None)
+        if callable(mark):
+            mark(dev_cfg.device_id)
         if new_tasks:
             await self.scheduler.reload_device_tasks(dev_cfg.device_id, new_tasks)
+        self._sync_fault_bits()
         # 与启动行为一致：新增设备自动连接 PLC（external-push 仅置 online）
         ok = await self.device_manager.connect_device(device)
         if not ok and device.status.value != "config_error":
@@ -723,6 +779,9 @@ class CollectorApp:
         # B35：generation 锁可能被做 Redis I/O 的 worker 线程长时间持有；从事件循环里
         # 直接取锁会连带卡住所有设备的调度，因此把取锁放到工作线程。
         await asyncio.to_thread(self.device_manager.invalidate_device, device_id)
+        unmark = getattr(self.scheduler, "unmark_device_available", None)
+        if callable(unmark):
+            unmark(device_id)
         await self.scheduler.reload_device_tasks(device_id, [])
         await self.device_manager.remove_device(device_id)
         logger.info("Runtime removed device %s", device_id)
@@ -736,6 +795,7 @@ class CollectorApp:
         device.config_version = dev_cfg.config_version
         new_tasks = [CollectTask(device=device, scan_task=st) for st in device.scan_tasks]
         await self.scheduler.reload_device_tasks(device_id, new_tasks)
+        self._sync_fault_bits()
         logger.info(
             "Device %s reloaded: version=%d, variables=%d, tasks=%d",
             device_id, dev_cfg.config_version, len(device.variables), len(new_tasks),

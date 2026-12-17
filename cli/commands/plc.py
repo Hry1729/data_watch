@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional
 
 import typer
 
+from cli.commands.common import run_authorized
 from cli.errors import EXIT_AUTH_REQUIRED, EXIT_USAGE, CliError
 from cli.session import AuthorizedSession
 from direct_read.api import read_point
@@ -93,6 +94,63 @@ def install_plc_commands(
             )
 
         execute(ctx, "plc get", operation)
+
+    @plc_app.command("batch-get")
+    def plc_batch_get(
+        ctx: typer.Context,
+        device: str = typer.Option(..., "--device", help="Collector device code."),
+        address: Optional[list[str]] = typer.Option(
+            None, "--address", help="PLC address. Repeat to read more than one."
+        ),
+        variable: Optional[list[str]] = typer.Option(
+            None, "--variable", help="Variable id or address. Repeatable."
+        ),
+        event_id: Optional[str] = typer.Option(None, "--event-id"),
+        alarm_time: Optional[str] = typer.Option(
+            None, "--alarm-time", help="Fault event time, epoch ms or ISO-8601."
+        ),
+        history_before_ms: int = typer.Option(5000, "--history-before-ms", min=0),
+        history_after_ms: int = typer.Option(5000, "--history-after-ms", min=0),
+        live_read: bool = typer.Option(True, "--live-read/--no-live-read"),
+        timeout: float = typer.Option(5.0, "--timeout", min=0.05, max=30.0),
+    ) -> None:
+        """经 Backend 做只读批量诊断。历史证据和事后实时值分开返回。"""
+
+        def operation(session: AuthorizedSession) -> dict[str, Any]:
+            # 诊断链路走 Backend HTTP，复用 Collector 已有连接；不走本机 direct_read。
+            points = [
+                {
+                    "pointId": item,
+                    "address": item,
+                    "symbol": item,
+                    "dataType": "BYTE",
+                    "valueKind": "read",
+                }
+                for item in [*(address or []), *(variable or [])]
+            ]
+            return session.request(
+                "POST",
+                "/api/device-monitor/diagnosis/batch-read",
+                json_body={
+                    "deviceCode": device,
+                    "eventId": event_id,
+                    "alarmTime": alarm_time,
+                    "faultCodes": [],
+                    "historyBeforeMs": history_before_ms,
+                    "historyAfterMs": history_after_ms,
+                    "points": points,
+                    "liveReadMissing": live_read,
+                    "timeoutMs": int(round(timeout * 1000)),
+                },
+            )
+
+        run_authorized(
+            ctx,
+            "plc batch-get",
+            execute=execute,
+            get_context=get_context,
+            operation=operation,
+        )
 
 
 def _read_authorized(state: Any, **kwargs: Any) -> dict[str, Any]:
