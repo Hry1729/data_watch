@@ -430,7 +430,7 @@ class WsPushManager:
         if not isinstance(payload, dict):
             return
         event = payload.get("event") if isinstance(payload.get("event"), dict) else payload
-        device = str(event.get("device_id") or event.get("device_code") or "")
+        device = str(event.get("device_id") or event.get("deviceCode") or event.get("device_code") or "")
         if not device:
             return
         message = {"type": "diagnosis.alarm", "event": event}

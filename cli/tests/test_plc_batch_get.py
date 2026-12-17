@@ -73,8 +73,9 @@ def test_batch_get_posts_diagnosis_api_and_prints_json(monkeypatch) -> None:
     assert payload["data"]["post_fault_live"]["points"][0]["value"] == 3
     assert captured["method"] == "POST"
     assert captured["path"] == "/api/device-monitor/diagnosis/batch-read"
-    assert captured["body"]["deviceId"] == "QC100"
-    assert captured["body"]["addresses"] == ["DB1.DBB0", "DB1.DBB1"]
+    assert captured["body"]["deviceCode"] == "QC100"
+    assert [item["address"] for item in captured["body"]["points"]] == ["DB1.DBB0", "DB1.DBB1"]
+    assert captured["body"]["points"][0]["pointId"] == "DB1.DBB0"
     assert captured["body"]["eventId"] == "evt-9"
     assert captured["body"]["historyBeforeMs"] == 1000
-    assert captured["body"]["liveRead"] is True
+    assert captured["body"]["liveReadMissing"] is True

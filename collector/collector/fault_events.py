@@ -75,15 +75,18 @@ class MemoryFaultEventStore:
         self._open: dict[str, str] = {}
 
     def append(self, event: Mapping[str, Any]) -> bool:
+        event_id = str(event.get("eventId") or event.get("event_id") or "")
+        id_key = f"id:{event.get('deviceCode') or event.get('device_id')}|{event_id}"
         key = fault_dedup_key(
-            str(event["device_id"]),
+            str(event.get("device_id") or event.get("deviceCode")),
             str(event["address"]),
-            str(event["event_type"]),
+            str(event.get("event_type") or event.get("eventType")),
             int(event["collected_at"]),
-            int(event["curr_value"]),
+            int(event.get("curr_value") if event.get("curr_value") is not None else event.get("currentValue")),
         )
-        if key in self._seen:
+        if id_key in self._seen or key in self._seen:
             return False
+        self._seen.add(id_key)
         self._seen.add(key)
         self.events.append(dict(event))
         return True
@@ -102,20 +105,34 @@ class MemoryFaultEventStore:
         *,
         device_id: str | None = None,
         since_event_id: str | None = None,
+        since_sequence: int | None = None,
         start_ms: int | None = None,
         end_ms: int | None = None,
     ) -> dict[str, Any]:
         rows = list(self.events)
         cursor_found = True
         if since_event_id:
-            index = next((i for i, item in enumerate(rows) if item.get("event_id") == since_event_id), None)
+            index = next(
+                (
+                    i
+                    for i, item in enumerate(rows)
+                    if item.get("event_id") == since_event_id or item.get("eventId") == since_event_id
+                ),
+                None,
+            )
             if index is None:
                 cursor_found = False
                 rows = []
             else:
                 rows = rows[index + 1 :]
         if device_id:
-            rows = [item for item in rows if item.get("device_id") == device_id]
+            rows = [
+                item
+                for item in rows
+                if item.get("device_id") == device_id or item.get("deviceCode") == device_id
+            ]
+        if since_sequence is not None:
+            rows = [item for item in rows if int(item.get("sequence") or 0) > int(since_sequence)]
         if start_ms is not None:
             rows = [item for item in rows if int(item.get("collected_at") or 0) >= start_ms]
         if end_ms is not None:
@@ -135,6 +152,10 @@ class RedisFaultEventStore:
             int(event["collected_at"]),
             int(event["curr_value"]),
         )
+        event_id = str(event.get("eventId") or event.get("event_id") or "")
+        id_key = f"dw:fault:id:{event.get('deviceCode') or event.get('device_id')}|{event_id}"
+        if event_id and not self.redis.set(id_key, "1", nx=True, px=7 * 24 * 3600 * 1000):
+            return False
         claimed = self.redis.set(key, "1", nx=True, px=7 * 24 * 3600 * 1000)
         if not claimed:
             return False
@@ -194,12 +215,14 @@ def _filter_rows(
     since_event_id: str | None,
     start_ms: int | None,
     end_ms: int | None,
+    since_sequence: int | None = None,
 ) -> dict[str, Any]:
     store = MemoryFaultEventStore()
     store.events = list(events)
     return store.query(
         device_id=device_id,
         since_event_id=since_event_id,
+        since_sequence=since_sequence,
         start_ms=start_ms,
         end_ms=end_ms,
     )
@@ -215,6 +238,8 @@ class FaultEventDetector:
         self._bits: dict[tuple[str, str], FaultBit] = {}
         self._prev: dict[tuple[str, str], int] = {}
         self._open: dict[tuple[str, str], str] = {}
+        self._initial: dict[tuple[str, str], str] = {}
+        self._sequence: dict[str, int] = {}
 
     def configure(self, bits: Iterable[FaultBit]) -> None:
         self._bits = {(bit.device_id, bit.address): bit for bit in bits}
@@ -273,18 +298,37 @@ class FaultEventDetector:
             self.store.clear_open(device_id, address)
         else:
             return None
+        self._sequence[device_id] = self._sequence.get(device_id, 0) + 1
+        event_id = f"fe-{uuid.uuid4().hex}"
+        initial = self._initial.get(key)
+        if event_type == "alarm" and initial is None:
+            self._initial[key] = event_id
+            initial = None
+        from data_watch_shared.diagnosis_control import format_iso8601
+
         event = {
-            "event_id": f"fe-{uuid.uuid4().hex}",
+            "event_id": event_id,
+            "eventId": event_id,
             "device_id": device_id,
+            "deviceCode": device_id,
             "fault_code": code,
+            "faultCode": code,
             "variable_id": variable_id,
             "address": address,
             "prev_value": prev,
+            "previousValue": prev,
             "curr_value": bit,
+            "currentValue": bit,
             "collected_at": collected_ms,
+            "alarmTime": format_iso8601(collected_ms),
             "quality_code": int(quality_code),
+            "quality": int(quality_code),
             "event_type": event_type,
+            "eventType": event_type,
             "related_alarm_event_id": related,
+            "relatedAlarmEventId": related,
+            "initialEventId": None if event_type == "alarm" and initial == event_id else initial,
+            "sequence": self._sequence[device_id],
         }
         stored = self.store.append(event)
         if not stored:

@@ -17,6 +17,19 @@ from data_watch_shared.diagnosis_control import (
     COVERAGE_INSUFFICIENT,
     CTRL_NOTIFY,
     CTRL_STREAM,
+    ERR_ADDRESS_WRITE_FORBIDDEN,
+    ERR_ALARM_TIME_INVALID,
+    ERR_COMMAND_EXPIRED,
+    ERR_CONTROL_TIMEOUT,
+    ERR_DEVICE_REQUIRED,
+    ERR_DEVICE_SCOPE_DENIED,
+    ERR_HISTORY_MISSING,
+    ERR_LIVE_NOT_RETURNED,
+    ERR_LIVE_READ_FAILED,
+    ERR_POINTS_REQUIRED,
+    ERR_STALE_OR_BAD_QUALITY,
+    ERR_TIMER_DONE_UNAVAILABLE,
+    ERR_VALIDATION,
     SOURCE_REDIS,
     SOURCE_TDENGINE,
     STATUS_COMPLETED,
@@ -24,15 +37,22 @@ from data_watch_shared.diagnosis_control import (
     STATUS_FAILED,
     STATUS_PENDING,
     TERMINAL_STATUSES,
+    access_mode,
+    boolish,
     build_command,
     coerce_epoch_ms,
     coverage_of,
+    device_in_scope,
     dumps_command,
+    format_iso8601,
     merge_samples,
     overall_coverage,
+    parse_alarm_time,
+    physical_read_key,
     redis_samples_for_tag,
     state_key,
     tag_source,
+    validate_read_address,
     window_bounds,
 )
 
@@ -42,9 +62,10 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class DiagnosisRequestError(Exception):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, code: str = ERR_VALIDATION) -> None:
         super().__init__(message)
         self.message = message
+        self.code = code
 
 
 def _first(payload: Mapping[str, Any], *names: str) -> Any:
@@ -62,36 +83,91 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
+def _point_from_item(item: Any, *, fallback_id: str | None = None) -> dict[str, Any]:
+    if isinstance(item, str):
+        address = item.strip()
+        point_id = fallback_id or address
+        return {
+            "pointId": point_id,
+            "address": address,
+            "symbol": address,
+            "dataType": "BYTE",
+            "valueKind": "read",
+        }
+    if not isinstance(item, Mapping):
+        raise DiagnosisRequestError("point must be an object", ERR_VALIDATION)
+    address = str(item.get("address") or item.get("ioAddress") or "").strip()
+    point_id = str(item.get("pointId") or item.get("point_id") or fallback_id or address).strip()
+    return {
+        "pointId": point_id,
+        "address": address,
+        "symbol": str(item.get("symbol") or point_id),
+        "dataType": str(item.get("dataType") or item.get("data_type") or "BYTE"),
+        "valueKind": str(item.get("valueKind") or item.get("value_kind") or ""),
+    }
+
+
 def parse_batch_request(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """正式字段是 camelCase。``deviceId`` / ``addresses`` / ``liveRead`` 仍作为兼容别名。"""
     if not isinstance(payload, Mapping):
         raise DiagnosisRequestError("batch-read body must be an object")
     device_id = str(
         _first(payload, "deviceCode", "device_code", "deviceId", "device_id") or ""
     ).strip()
     if not device_id:
-        raise DiagnosisRequestError("deviceId is required")
-    addresses = _as_list(_first(payload, "addresses", "points"))
-    variables = _as_list(_first(payload, "variables"))
-    if not addresses and not variables:
-        raise DiagnosisRequestError("addresses or variables are required")
+        raise DiagnosisRequestError("deviceCode is required", ERR_DEVICE_REQUIRED)
+    raw_points = _as_list(payload.get("points"))
+    if not raw_points:
+        raw_points = _as_list(_first(payload, "addresses")) + _as_list(_first(payload, "variables"))
+    points = [_point_from_item(item) for item in raw_points if item not in (None, "")]
+    if not points:
+        raise DiagnosisRequestError("points are required", ERR_POINTS_REQUIRED)
+    for point in points:
+        problem = validate_read_address(point["address"])
+        if problem:
+            raise DiagnosisRequestError(
+                f"{point['address'] or point['pointId']} is not a read address",
+                problem,
+            )
+        point["accessMode"] = access_mode(point["address"], point["valueKind"])
     alarm_raw = _first(payload, "alarmTime", "alarm_time")
-    alarm_ms = coerce_epoch_ms(alarm_raw) if alarm_raw is not None else None
+    alarm_ms = None
+    if alarm_raw is not None:
+        alarm_ms, alarm_error = parse_alarm_time(alarm_raw)
+        if alarm_error:
+            raise DiagnosisRequestError("alarmTime must be timezone-aware ISO 8601", alarm_error)
     before = _first(payload, "historyBeforeMs", "history_before_ms")
     after = _first(payload, "historyAfterMs", "history_after_ms")
     before_ms = 5000 if before is None else int(before)
     after_ms = 5000 if after is None else int(after)
     if before_ms < 0 or after_ms < 0:
         raise DiagnosisRequestError("history window must be >= 0")
-    live_raw = _first(payload, "liveRead", "live_read")
-    live_read = True if live_raw is None else bool(live_raw)
+    if "liveReadMissing" in payload:
+        live_read = bool(payload.get("liveReadMissing"))
+    else:
+        live_raw = _first(payload, "liveRead", "live_read")
+        live_read = True if live_raw is None else bool(live_raw)
     timeout_raw = _first(payload, "timeoutMs", "timeout_ms")
     timeout_ms = 5000 if timeout_raw is None else int(timeout_raw)
     request_id = str(_first(payload, "requestId", "request_id") or uuid.uuid4().hex)
+    fault_codes = [str(item) for item in _as_list(_first(payload, "faultCodes", "fault_codes"))]
+    physical: list[dict[str, Any]] = []
+    seen_physical: set[tuple[str, str, str, str]] = set()
+    for point in points:
+        key = physical_read_key(device_id, point["address"], point["dataType"], point["valueKind"])
+        point["physicalKey"] = key
+        if key in seen_physical:
+            continue
+        seen_physical.add(key)
+        physical.append(point)
     return {
         "device_id": device_id,
-        "addresses": addresses,
-        "variables": variables,
+        "points": points,
+        "physical_points": physical,
+        "addresses": [point["address"] for point in physical],
+        "variables": [],
         "event_id": _first(payload, "eventId", "event_id"),
+        "fault_codes": fault_codes,
         "alarm_time_ms": alarm_ms,
         "history_before_ms": before_ms,
         "history_after_ms": after_ms,
@@ -224,18 +300,155 @@ async def _historical_evidence(
     }
 
 
-def _missing(evidence: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _missing(evidence: Mapping[str, Any], points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    weak = {
+        str(tag.get("address") or tag.get("tag"))
+        for tag in evidence.get("tags") or []
+        if tag.get("coverage") == COVERAGE_INSUFFICIENT
+    }
     missing = []
+    seen: set[str] = set()
+    for point in points:
+        address = point["address"]
+        if address not in weak and point["pointId"] not in weak:
+            continue
+        if point["pointId"] in seen:
+            continue
+        seen.add(point["pointId"])
+        missing.append(
+            {
+                "pointId": point["pointId"],
+                "tag": point["pointId"] if point["pointId"] == address else address,
+                "address": address,
+                "scope": "history",
+                "reason": ERR_HISTORY_MISSING,
+            }
+        )
+    return missing
+
+
+def _sample_record(point_id: str, sample: Mapping[str, Any]) -> dict[str, Any]:
+    quality = int(sample.get("quality") or 0)
+    sampled_ms = coerce_epoch_ms(sample.get("ts") or sample.get("timestamp") or sample.get("sampled_at_ms"))
+    source = str(sample.get("source") or SOURCE_REDIS)
+    batch = sample.get("batch_id") or sample.get("batchId") or f"{source}:{sampled_ms}"
+    value = sample.get("value")
+    if quality != 0:
+        value = None
+    return {
+        "pointId": point_id,
+        "value": value,
+        "sampledAt": format_iso8601(sampled_ms) if sampled_ms is not None else None,
+        "source": source,
+        "quality": quality,
+        "batchId": str(batch),
+    }
+
+
+def _history_by_address(evidence: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for tag in evidence.get("tags") or []:
-        if tag.get("coverage") == COVERAGE_INSUFFICIENT:
-            missing.append(
+        address = str(tag.get("address") or tag.get("tag"))
+        good = []
+        for sample in tag.get("samples") or []:
+            if int(sample.get("quality") or 0) != 0:
+                continue
+            good.append(sample)
+        grouped[address] = good
+    return grouped
+
+
+def _live_by_address(live: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for item in live.get("points") or []:
+        if not isinstance(item, Mapping):
+            continue
+        address = str(item.get("address") or item.get("tag") or "")
+        if address and address not in found:
+            found[address] = dict(item)
+    return found
+
+
+def _attach_contract(
+    response: dict[str, Any],
+    request: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    live: Mapping[str, Any],
+) -> None:
+    """补上交接契约的 camelCase 数组。旧的 snake_case 字段保留为兼容别名。"""
+    history = _history_by_address(evidence)
+    live_map = _live_by_address(live)
+    historical: list[dict[str, Any]] = []
+    post_fault: list[dict[str, Any]] = []
+    missing = list(response["missing"])
+    live_status = str(live.get("status") or "")
+    live_error = str(live.get("error") or "")
+    for point in request["points"]:
+        address = point["address"]
+        samples = history.get(address) or []
+        if samples:
+            historical.extend(_sample_record(point["pointId"], sample) for sample in samples)
+        else:
+            historical.append(
                 {
-                    "tag": tag.get("tag"),
-                    "address": tag.get("address"),
-                    "reason": "insufficient_history",
+                    "pointId": point["pointId"],
+                    "value": None,
+                    "sampledAt": None,
+                    "source": SOURCE_REDIS,
+                    "quality": None,
+                    "batchId": None,
                 }
             )
-    return missing
+        if not request["live_read"] or live_status == "skipped":
+            continue
+        item = live_map.get(address)
+        timer = point.get("accessMode") == "timer_done" or access_mode(address, point.get("valueKind")) == "timer_done"
+        if item is not None and timer and not boolish(item.get("value")):
+            missing.append(
+                {
+                    "pointId": point["pointId"],
+                    "tag": address,
+                    "address": address,
+                    "scope": "live",
+                    "reason": ERR_TIMER_DONE_UNAVAILABLE,
+                }
+            )
+            continue
+        if item is None or item.get("value") is None or int(item.get("quality") or 0) != 0:
+            reason = ERR_LIVE_READ_FAILED
+            if live_error in {"collector_timeout", "scheduler_timeout", "backend_wait_timeout"}:
+                reason = ERR_CONTROL_TIMEOUT
+            elif live_status == STATUS_EXPIRED or live_error == "command_expired":
+                reason = ERR_COMMAND_EXPIRED
+            elif item is not None and int(item.get("quality") or 0) != 0:
+                reason = ERR_STALE_OR_BAD_QUALITY
+            elif item is None:
+                reason = ERR_LIVE_NOT_RETURNED
+            missing.append(
+                {
+                    "pointId": point["pointId"],
+                    "tag": address,
+                    "address": address,
+                    "scope": "live",
+                    "reason": reason,
+                }
+            )
+            continue
+        sampled_ms = coerce_epoch_ms(item.get("timestamp") or item.get("sampled_at_ms") or live.get("read_at"))
+        post_fault.append(
+            {
+                "pointId": point["pointId"],
+                "value": item.get("value"),
+                "sampledAt": format_iso8601(sampled_ms) if sampled_ms is not None else None,
+                "source": item.get("source") or "live_once",
+                "quality": int(item.get("quality") or 0),
+                "batchId": str(item.get("batch_id") or item.get("batchId") or f"live:{sampled_ms}"),
+            }
+        )
+    response["historicalEvidence"] = historical
+    response["postFaultLive"] = post_fault
+    response["missing"] = missing
+    response["historyCoverage"] = evidence.get("coverage")
 
 
 async def batch_read(
@@ -245,9 +458,15 @@ async def batch_read(
     tdengine: Any | None = None,
     control: Any | None = None,
     now_ms: Any | None = None,
+    allowed_devices: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """一次诊断读取：历史证据和触发后的实时值分开返回。"""
     request = parse_batch_request(payload)
+    if not device_in_scope(request["device_id"], allowed_devices):
+        raise DiagnosisRequestError(
+            f"device {request['device_id']} is outside the caller scope",
+            ERR_DEVICE_SCOPE_DENIED,
+        )
     clock = now_ms or (lambda: int(time.time() * 1000))
     accepted_at = int(clock())
     started = time.perf_counter()
@@ -305,18 +524,27 @@ async def batch_read(
             timings["scheduler_wait_ms"] = live.pop("scheduler_wait_ms", None)
             timings["plc_read_ms"] = live.pop("plc_read_ms", None)
             merge_stats = live.pop("merge_stats", None)
+            if isinstance(merge_stats, dict):
+                merge_stats = dict(merge_stats)
+                merge_stats["requested_tag_count"] = len(request["points"])
+                merge_stats["deduplicated_tag_count"] = len(request["physical_points"])
     timings["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
     response = {
         "request_id": request["request_id"],
+        "taskTraceId": request["request_id"],
         "device_id": request["device_id"],
+        "deviceCode": request["device_id"],
         "event_id": request["event_id"],
+        "eventId": request["event_id"],
         "alarm_time": request["alarm_time_ms"],
         "historical_evidence": evidence,
         "post_fault_live": live,
-        "missing": _missing(evidence),
+        "missing": _missing(evidence, request["points"]),
         "timings": timings,
         "merge_stats": merge_stats,
+        "mergeStats": merge_stats,
     }
+    _attach_contract(response, request, evidence, live)
     logger.info(
         "diagnosis.batch_read request_id=%s total_ms=%s control_dispatched_ms=%s "
         "scheduler_wait_ms=%s plc_read_ms=%s result_return_ms=%s coverage=%s live=%s",
@@ -496,27 +724,45 @@ class RedisControlChannel:
         }
 
 
+def _event_id(item: Mapping[str, Any]) -> str:
+    return str(item.get("eventId") or item.get("event_id") or "")
+
+
+def _event_device(item: Mapping[str, Any]) -> str:
+    return str(item.get("deviceCode") or item.get("device_id") or "")
+
+
+def _event_time_ms(item: Mapping[str, Any]) -> int:
+    if item.get("collected_at") is not None:
+        return int(item["collected_at"])
+    parsed, _error = parse_alarm_time(item.get("alarmTime"))
+    return int(parsed or 0)
+
+
 def filter_fault_events(
     events: Iterable[Mapping[str, Any]],
     *,
     device_id: str | None = None,
     since_event_id: str | None = None,
+    since_sequence: int | None = None,
     start_ms: int | None = None,
     end_ms: int | None = None,
 ) -> dict[str, Any]:
     rows = [dict(item) for item in events]
     cursor_found = True
     if since_event_id:
-        index = next((i for i, item in enumerate(rows) if item.get("event_id") == since_event_id), None)
+        index = next((i for i, item in enumerate(rows) if _event_id(item) == since_event_id), None)
         if index is None:
             cursor_found = False
             rows = []
         else:
             rows = rows[index + 1 :]
     if device_id:
-        rows = [item for item in rows if item.get("device_id") == device_id]
+        rows = [item for item in rows if _event_device(item) == device_id]
+    if since_sequence is not None:
+        rows = [item for item in rows if int(item.get("sequence") or 0) > int(since_sequence)]
     if start_ms is not None:
-        rows = [item for item in rows if int(item.get("collected_at") or 0) >= start_ms]
+        rows = [item for item in rows if _event_time_ms(item) >= start_ms]
     if end_ms is not None:
-        rows = [item for item in rows if int(item.get("collected_at") or 0) <= end_ms]
+        rows = [item for item in rows if _event_time_ms(item) <= end_ms]
     return {"events": rows, "cursor_found": cursor_found}

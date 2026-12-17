@@ -188,14 +188,31 @@ async def read_live(device: Any, items: Iterable[Any], *, timeout_s: float | Non
     else:
         raw = await read
     plc_read_ms = (time.perf_counter() - started) * 1000
+    batch_meta: dict[str, dict[str, Any]] = {}
+    plain: dict[str, Any] = {}
+    for address, value in dict(raw or {}).items():
+        if isinstance(value, dict) and "payload" in value:
+            batch_meta[address] = value
+            plain[address] = value.get("payload")
+        else:
+            plain[address] = value
     decoded: dict[str, Any] = {}
     decode = plan["decode"]
     if decode is not None and plan["result_map"]:
-        decoded = decode(raw or {}, plan["result_map"])
+        decoded = decode(plain, plan["result_map"])
     read_at_ms = int(time.time() * 1000)
+    block_ids = {
+        block.address: f"blk-{index}"
+        for index, block in enumerate(plan["blocks"])
+    }
     points = []
     for spec in specs:
         value = decoded.get(spec.variable_id, MISSING_RESULT)
+        mapping = (plan["result_map"] or {}).get(spec.variable_id) or {}
+        block_address = str(mapping.get("block_address") or spec.address)
+        meta = batch_meta.get(block_address) or {}
+        sampled_at = int(meta.get("sampled_at_ms") or read_at_ms)
+        batch_id = str(meta.get("batch_id") or block_ids.get(block_address) or f"blk-{block_address}")
         if value is MISSING_RESULT or value is None:
             points.append(
                 {
@@ -204,7 +221,9 @@ async def read_live(device: Any, items: Iterable[Any], *, timeout_s: float | Non
                     "variable_id": spec.variable_id,
                     "value": None,
                     "quality": QUALITY_BAD,
-                    "timestamp": read_at_ms,
+                    "timestamp": sampled_at,
+                    "sampled_at_ms": sampled_at,
+                    "batch_id": batch_id,
                     "source": "live_once",
                 }
             )
@@ -216,7 +235,9 @@ async def read_live(device: Any, items: Iterable[Any], *, timeout_s: float | Non
                 "variable_id": spec.variable_id,
                 "value": _json_value(value),
                 "quality": QUALITY_GOOD,
-                "timestamp": read_at_ms,
+                "timestamp": sampled_at,
+                "sampled_at_ms": sampled_at,
+                "batch_id": batch_id,
                 "source": "live_once",
             }
         )

@@ -118,18 +118,28 @@ def install_plc_commands(
 
         def operation(session: AuthorizedSession) -> dict[str, Any]:
             # 诊断链路走 Backend HTTP，复用 Collector 已有连接；不走本机 direct_read。
+            points = [
+                {
+                    "pointId": item,
+                    "address": item,
+                    "symbol": item,
+                    "dataType": "BYTE",
+                    "valueKind": "read",
+                }
+                for item in [*(address or []), *(variable or [])]
+            ]
             return session.request(
                 "POST",
                 "/api/device-monitor/diagnosis/batch-read",
                 json_body={
-                    "deviceId": device,
-                    "addresses": list(address or []),
-                    "variables": list(variable or []),
+                    "deviceCode": device,
                     "eventId": event_id,
                     "alarmTime": alarm_time,
+                    "faultCodes": [],
                     "historyBeforeMs": history_before_ms,
                     "historyAfterMs": history_after_ms,
-                    "liveRead": live_read,
+                    "points": points,
+                    "liveReadMissing": live_read,
                     "timeoutMs": int(round(timeout * 1000)),
                 },
             )

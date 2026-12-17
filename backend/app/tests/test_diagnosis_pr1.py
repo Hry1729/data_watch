@@ -86,8 +86,18 @@ def test_parse_request_dedups_and_accepts_repo_device_names() -> None:
     assert parsed["device_id"] == "QC100"
     assert parsed["event_id"] == "evt-1"
     assert parsed["alarm_time_ms"] == ALARM
+    assert len(parsed["physical_points"]) == 2
     with pytest.raises(DiagnosisRequestError):
-        parse_batch_request({"deviceId": "QC100"})
+        parse_batch_request({"deviceCode": "QC100"})
+
+
+def test_naive_alarm_time_and_write_address_are_rejected() -> None:
+    with pytest.raises(DiagnosisRequestError) as naive:
+        parse_batch_request(_payload(alarmTime="2026-01-15T08:00:00"))
+    assert naive.value.code == "NAIVE_TIMESTAMP"
+    with pytest.raises(DiagnosisRequestError) as denied:
+        parse_batch_request(_payload(addresses=["DB1.DBW0:=1"]))
+    assert denied.value.code == "ADDRESS_WRITE_FORBIDDEN"
 
 
 @pytest.mark.asyncio
