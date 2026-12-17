@@ -124,11 +124,11 @@ MysqlMapper.get_or_load(QC100, g001, 12)
 
 ### 5.1 config_version 的意义
 
-缓存键是 `(device_code, group_code)`，物理映射来自永久表 `point_storage_mapping`；`device_point_group.config_version` 只作为 Stream 消息与日志上下文，不是缓存失效依据。
+缓存键是 `(device_code, group_code)`，物理映射来自永久表 `point_storage_mapping`。`device_point_group.config_version` 不是拒绝历史消息的依据，但也不是完全无关：Stream 中的 `config_version` 高于该组已见版本时，Writer 重载一次永久 mapping（App 保存、`points resync`、直接改库后递增版本都会触发），重载失败则沿用旧映射并记下版本。
 
 ### 5.2 版本不一致降级
 
-历史 Stream 中的 `config_version` 即使与当前控制面版本不同，writer 仍使用永久 mapping 解码，不因版本差异拒绝历史消息。热缓存发现新 `var_id` 时运行期 reload 永久 mapping；reload 失败或仍无映射则不 ACK，保留 PEL 以避免新点静默漏写。这依赖 TDengine schema **只增不减**：旧列不会被删除，旧数据仍可落入原列。
+历史 Stream 中的 `config_version` 即使与当前控制面版本不同，writer 仍使用永久 mapping 解码，不因版本差异拒绝历史消息；只有收到更高版本时才 reload 永久 mapping。热缓存发现新 `var_id` 时同样运行期 reload 永久 mapping；reload 失败或仍无映射则不 ACK，保留 PEL 以避免新点静默漏写。加载映射时会 strip 列名与超级表名，strip 后仍不合法的列单独剔除并报错，同一帧其它点照常写入。这依赖 TDengine schema **只增不减**：旧列不会被删除，旧数据仍可落入原列。
 
 ---
 

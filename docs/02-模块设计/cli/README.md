@@ -26,7 +26,7 @@ CLI 负责：
 
 CLI 不负责：
 
-- 直接读写 MySQL、Redis、TDengine；
+- 直接读写 MySQL、Redis、TDengine（例外：`plc get` 为现场直读，拓扑解析可只读查询 MySQL 或本地快照，不写库）；
 - 直接操作 Collector、Writer 或 Edge Agent 进程；
 - 替代 Backend 权限和业务校验；
 - 实现尚不存在的设备点位告警引擎；
@@ -77,8 +77,8 @@ python -m cli.main commands list
 
 ## 当前验收基线
 
-- CLI 自动化测试：98 项通过；
-- CLI 叶子命令与访问策略：128 对 128，无缺失、无冗余；
+- CLI 自动化测试：以 `cli/tests` 实际运行结果为准（历史记录为 98 项通过）；
+- CLI 叶子命令与访问策略：130 对 130，无缺失、无冗余（2026-11-09 用 `commands list` 核对）；
 - Windows ZIP：隔离安装、版本、错误 JSON、命令 schema、卸载均已验证；
 - 更新清单：Ed25519 签名、SHA-256 和文件大小均由 CLI 自身验证；
 - Backend 本次 CLI 契约测试：Refresh 与 release 路由 5 项通过。

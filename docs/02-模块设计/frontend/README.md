@@ -95,7 +95,8 @@ flowchart TD
 
 - 连接后第一条消息发 `{"type":"auth","token":"<token>"}`，再发 `subscribe {device_code, group_code}`；
 - 处理 `snapshot`（全量）/ `diff`（增量合并）/ `offline`（置离线）——与 backend `ws_push` 协议一致；
-- 指数退避重连（3s→30s）、页面可见性恢复时重连、`switchGroup` 切换分组、卸载时 `unsubscribe`。
+- 指数退避重连（3s→30s）、页面可见性恢复时重连、`switchGroup` 切换分组、卸载时 `unsubscribe`；
+- Bool 型点位以状态泳道渲染（`BoolLanes.vue`，与 App 一致），不作为普通数值列展示。
 
 ### 5.4 历史查询与 Perspective
 
@@ -128,6 +129,8 @@ sequenceDiagram
     FE->>FE: 进入业务页面
 ```
 
+登录后若后端要求强制改密，路由守卫会停留在改密页；改密完成且不再强制改密时离开改密页，不再被保存的 redirect 拉回（`shouldLeavePasswordChangePage`）。
+
 ### 6.2 实时监控
 
 进入监控页 → `useRealtimeWs` 连 backend WS → `subscribe` 设备分组 → 首帧 `snapshot` 全量、之后 `diff` 增量更新 → 切换设备/分组 `switchGroup` → 离开页面 `unsubscribe`。
@@ -138,7 +141,7 @@ sequenceDiagram
 
 frontend 是消费端：
 
-- **REST**：backend `/api/auth/*`、`/api/device-monitor/*`（设备/点位/实时/历史/日志/仪表盘）、`/api/user|role`、`/api/v3/system/menu`；
+- **REST**：backend `/api/auth/*`、`/api/device-monitor/*`（设备/点位/实时/历史/日志/仪表盘）、`/api/user/list`、`/api/role/list`、`/api/v3/system/menus`；
 - **WebSocket**：实时监控 `/ws/realtime-push`（ws_push）、历史 Perspective 快照通道。
 
 契约见《03-数据与契约/契约/API契约》《WebSocket协议》。

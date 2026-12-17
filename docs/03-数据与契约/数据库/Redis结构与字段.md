@@ -38,7 +38,7 @@ flowchart LR
 分组的意义：
 
 - 降低实时页订阅和 Redis 读写放大；
-- 让 writer 以 `(device_code, group_code)` 选择永久 mapping；`config_version` 仅随消息保留作上下文；
+- 让 writer 以 `(device_code, group_code)` 选择永久 mapping；`config_version` 随消息传递，更高版本触发一次永久 mapping reload；
 - 支撑不同扫描周期、不同业务页面按需读取；
 - 为 TDengine 列位管理提供边界。
 
@@ -343,7 +343,7 @@ DLQ 是人工排查入口，不是自动重放机制。**它不按投递次数�
 |-----------|------------|
 | `stream_shard_count` | collector 与 writer 必须相同 |
 | `group_code` | MySQL、Redis key、前端订阅必须一致 |
-| `config_version` | collector 写入 stream；writer 用于上下文/日志，不驱动永久 mapping 缓存失效 |
+| `config_version` | collector 写入 stream；writer 用于日志上下文，收到高于已见版本时触发一次永久 mapping reload（旧版本消息仍可解码） |
 | `device_type` | Redis stream key 与 TDengine stable `sd{device_type}` 对齐 |
 | `device_code` | Redis key、TDengine 子表、MySQL 设备编号对齐 |
 

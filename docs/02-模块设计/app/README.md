@@ -137,6 +137,8 @@ flowchart TD
 | 系统管理 | 用户/角色/菜单 | `/system/*` | backend system |
 | — | 设置 | `/settings?tab=` | agent admin config |
 
+目录自动刷新：设备管理、点位管理、实时监控与设备选择器对设备/点位目录查询使用共享的 10s 轮询间隔（`DIRECTORY_REFRESH_INTERVAL_MS = 10_000`，定义在 `src/hooks/useBackendQuery.ts`），直接 SQL 新增设备/点位后无需手动刷新页面即可看到；轮询失败时保留上次结果，并在页面显示“刷新失败，显示上次结果”提示（悬停可看错误信息）。
+
 ---
 
 ## 6. 主要流程

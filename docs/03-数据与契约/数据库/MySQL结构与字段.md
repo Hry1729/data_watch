@@ -47,7 +47,7 @@ flowchart LR
 | `device_code` | `device` | 设备唯一编码，参与 Redis key 与 TDengine 子表名，不允许随意变更 |
 | `type_code` | `device_type` | 设备类型编码，映射 TDengine 超级表 `sd{type_code}` |
 | `group_code` | `device_point_group` | 点位分组编码，参与 Redis key 与 writer 映射维度 |
-| `config_version` | `device_point_group` | 点位分组配置版本，随 Stream 传递作校验/日志上下文；不是永久 mapping 缓存失效依据 |
+| `config_version` | `device_point_group` | 点位分组配置版本，随 Stream 传递；更高版本触发 writer 重载一次永久 mapping，旧版本消息仍可解码 |
 | `td_column_name` | `device_variable` | TDengine 物理列名，唯一事实源 |
 | `var_seq` | `device_variable` | 业务展示/排序序号，不是 TDengine 物理列名 |
 | `var_address` / `var_offset` / `var_bit` | `device_variable` | 协议地址、偏移、bit 位 |
@@ -61,7 +61,7 @@ flowchart LR
 2. **入库映射权威在 MySQL**：writer 用 `device_variable.td_column_name` 把 Redis 中的 `var_id` 映射到 TDengine 列。
 3. **`device_code` 不可改**：它参与 Redis key、TDengine 子表名和前端展示；改名会断裂历史链路。
 4. **列位只增不回收**：软删除点位不回收 TDengine 列，保证 schema 只增不减。
-5. **永久物理映射**：writer 从 `point_storage_mapping` 按 `(device_code, group_code)` 读取并缓存物理坐标；`config_version` 不使缓存失效，热缓存发现新点位时运行期 reload。
+5. **永久物理映射**：writer 从 `point_storage_mapping` 按 `(device_code, group_code)` 读取并缓存物理坐标；旧 `config_version` 仍可解码，收到更高版本或发现新点位时运行期 reload。
 6. **软删除 + 启用双标志**：查询通常需要同时过滤 `deleted=0` 与 `enable=1`。
 
 ---
@@ -134,7 +134,7 @@ RBAC 规则：
 | 设备编号 | `device.device_code` | key 中 `{device_code}` | 子表名 / tag |
 | 设备类型 | `device_type.type_code` | stream key `{device_type}` | 超级表 `sd{device_type}` |
 | 点位分组 | `device_point_group.group_code` | key 中 `{group_code}` | writer 映射加载维度 |
-| 配置版本 | `device_point_group.config_version` | stream field `config_version` | 不存储；仅作 Ingest 校验及 Writer 上下文，不影响永久 mapping 缓存 |
+| 配置版本 | `device_point_group.config_version` | stream field `config_version` | 不存储；Ingest 校验及 Writer 上下文，更高版本触发一次永久 mapping reload |
 | 点位 ID | `device_variable.id` | stream/latest/window 的 `var_id` | 不直接存储 |
 | 物理列名 | `device_variable.td_column_name` | 不在 stream 中直接信任 | 列名 |
 | 点位类型 | `device_variable.var_type` | 值以字符串/数值表达 | 统一 DOUBLE，展示时回查 MySQL |
@@ -153,12 +153,12 @@ RBAC 规则：
 
 > 本节从当前 live MySQL `information_schema` 自动整理，避免旧 SQL 注释乱码或旧文档过期字段污染现行文档。字段以当前实际数据库为准；若字段与代码不一致，按本项目规则改代码、不改 schema。
 
-**live `device_watch` 共 35 张表**（2026-10 以只读查询 live `information_schema` 核对）。本节此前声称的"当前 26 张表"已过时，**勿再引用该数字**。
+**live `device_watch` 预期 36 张表**（2026-10 以只读查询 live `information_schema` 核对为 35 张；2026-11 新增 `device_config_digest`，因本机 MySQL 未运行未再实测，按代码预期为 36 张）。本节此前声称的"当前 26 张表"已过时，**勿再引用该数字**。
 
-> - 本节逐表列出其中 **26 张**；**尚未收录的 9 张**为：`collector_setting`、`data_watch_schema_migration`、`device_assignment`、`driver_operation`、`installed_driver`、`node_registration_code`、`point_storage_mapping`、`point_storage_mapping_staging`、`sys_node`。**不要把本节当作完整基线。**
-> - 本节列出的 26 张表在 live 库中**均存在**；不存在"只写在文档里"的表。
+> - 本节逐表列出其中 **29 张**（原 26 张 + `point_storage_mapping`、`point_storage_mapping_staging`、`device_config_digest`）；**尚未收录的 7 张**为：`collector_setting`、`data_watch_schema_migration`、`device_assignment`、`driver_operation`、`installed_driver`、`node_registration_code`、`sys_node`。**不要把本节当作完整基线。**
+> - 本节列出的 29 张表在 live 库中**均存在**（2026-10 核对；其中 `point_storage_mapping`、`point_storage_mapping_staging` 的 DDL 见 `scripts/sql/db6_distributed_core.sql`，`device_config_digest` 由 backend 启动时 `CREATE TABLE IF NOT EXISTS` 自动建表）；不存在"只写在文档里"的表。
 > - 仓库**没有**可单独建出全部业务表的完整基线 SQL：`scripts/sql/` 只有 `db1`–`db6` 增量脚本，另有 12 张表由 `backend/app/models/` 的 ORM 模型定义。`device_type`、`device_group`、`comm_protocol`、`device`、`device_variable`、`unit_dict`、`variable_template` 等业务表在 live 库中存在，但其 DDL **不在本仓库**；新机首装必须按运维手册交付经验证的库备份/基线，不能只跑增量脚本。
-> - **重建方式**（只读，不改业务库）：按 `table_schema='device_watch'` 从 `information_schema.columns` / `statistics` 导出，重新生成本节并覆盖全部 35 张表；同时逐列核对 `backend/app/models/` 与 `scripts/sql/db*.sql`，把新增列（如 `config_version` 一类）一并补齐。
+> - **重建方式**（只读，不改业务库）：按 `table_schema='device_watch'` 从 `information_schema.columns` / `statistics` 导出，重新生成本节并覆盖全部 36 张表；同时逐列核对 `backend/app/models/` 与 `scripts/sql/db*.sql`，把新增列（如 `config_version` 一类）一并补齐。
 
 ### 8.1 设备与点位域
 
@@ -429,6 +429,46 @@ RBAC 规则：
 
 - `fk_template_variable_template`: `template_id` -> `variable_template.id`
 - `fk_template_variable_unit`: `unit_id` -> `unit_dict.id`
+
+#### `point_storage_mapping`
+
+用途：点位永久物理存储映射（`point_id` → TDengine 超级表/子表/列名）。写入后不可变；writer 按 `(device_code, group_code)` 读取并缓存，用于解码历史配置版本的消息。DDL 见 `scripts/sql/db6_distributed_core.sql`；App 配置链路与 `points resync`/自动校准任务负责补建。
+
+| 字段 | 类型 | 可空 | 默认值 | 键 | 说明 |
+|------|------|------|--------|----|------|
+| `point_id` | `bigint` | NO |  | PRI | 点位 ID（`device_variable.id`） |
+| `device_code` | `varchar(64)` | NO |  | UNI | 设备编码 |
+| `device_type_code` | `varchar(32)` | NO |  |  | 设备类型编码（超级表 `sd{device_type_code}`） |
+| `stable_name` | `varchar(64)` | NO |  |  | TDengine 超级表名 |
+| `child_table` | `varchar(64)` | NO |  |  | TDengine 子表名 |
+| `group_code` | `varchar(64)` | NO |  | MUL | 点位分组编码 |
+| `td_column_name` | `varchar(32)` | NO |  |  | TDengine 物理列名 |
+| `var_type` | `varchar(32)` | NO |  |  | 点位类型 |
+| `created_at` | `datetime(3)` | NO | CURRENT_TIMESTAMP(3) |  | 创建时间 |
+
+索引：
+
+- `PRIMARY (`point_id`)`
+- `UNIQUE uq_mapping_device_col (`device_code`, `td_column_name`)`
+- `KEY idx_mapping_decode (`device_code`, `group_code`, `point_id`)`
+
+#### `point_storage_mapping_staging`
+
+用途：映射回填校验暂存表。列与 `point_storage_mapping` 相同，但无主键/唯一约束，`created_at` 无默认值；用于回填前的校验比对，不作为 writer 读取来源。DDL 见 `scripts/sql/db6_distributed_core.sql`。
+
+| 字段 | 类型 | 可空 | 默认值 | 键 | 说明 |
+|------|------|------|--------|----|------|
+| `point_id` | `bigint` | NO |  |  | 点位 ID |
+| `device_code` | `varchar(64)` | NO |  |  | 设备编码 |
+| `device_type_code` | `varchar(32)` | NO |  |  | 设备类型编码 |
+| `stable_name` | `varchar(64)` | NO |  |  | TDengine 超级表名 |
+| `child_table` | `varchar(64)` | NO |  |  | TDengine 子表名 |
+| `group_code` | `varchar(64)` | NO |  |  | 点位分组编码 |
+| `td_column_name` | `varchar(32)` | NO |  |  | TDengine 物理列名 |
+| `var_type` | `varchar(32)` | NO |  |  | 点位类型 |
+| `created_at` | `datetime(3)` | NO |  |  | 创建时间 |
+
+索引：无显式索引。
 
 #### `cross_db_task`
 
@@ -974,713 +1014,19 @@ RBAC 规则：
 
 - `fk_plc_connection_log_device`: `device_id` -> `device.id`
 
-------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `type_code` | `varchar(50) NOT NULL` |  |
-| `type_name` | `varchar(100) NOT NULL` |  |
-| `description` | `varchar(255) NULL DEFAULT NULL` | 描述 |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` | 创建者 |
-| `create_time` | `datetime NOT NULL` |  |
+#### `device_config_digest`
 
-约束与索引：
+用途：Backend 自动校准任务（`catalog_reconcile`）保存的设备配置内容摘要，用于判断某设备自上次校准后配置是否变化；未变化则跳过校准。backend 启动时 `CREATE TABLE IF NOT EXISTS` 自动建表（见 `backend/app/services/catalog_reconcile.py`）。
 
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_device_type_type_code`(`type_code` ASC) USING BTREE`
+| 字段 | 类型 | 可空 | 默认值 | 键 | 说明 |
+|------|------|------|--------|----|------|
+| `device_id` | `bigint` | NO |  | PRI | 设备 ID（`device.id`） |
+| `digest` | `char(64)` | NO |  |  | 设备配置内容摘要（含算法版本前缀，如 `v1`） |
+| `update_time` | `datetime DEFAULT_GENERATED on update CURRENT_TIMESTAMP` | NO | CURRENT_TIMESTAMP |  | 摘要写回时间 |
 
-#### `device_group`
+索引：
 
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `group_code` | `varchar(50) NOT NULL` |  |
-| `group_name` | `varchar(100) NOT NULL` |  |
-| `description` | `varchar(255) NULL DEFAULT NULL` | 描述 |
-| `create_user` | `varchar(255) NULL DEFAULT NULL` | 创建者 |
-| `create_time` | `datetime NOT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_device_group_group_code`(`group_code` ASC) USING BTREE`
-
-#### `comm_protocol`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `protocol` | `varchar(20) NOT NULL` |  |
-| `server` | `varchar(20) NULL DEFAULT NULL` |  |
-| `port` | `int NULL DEFAULT NULL` |  |
-| `description` | `varchar(255) NULL DEFAULT NULL` | 描述 |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` | 创建者 |
-| `create_time` | `datetime NOT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_comm_protocol_protocol`(`protocol` ASC) USING BTREE`
-
-#### `device`
-
-用途：设备
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `device_code` | `varchar(20) NOT NULL` |  |
-| `device_name` | `varchar(20) NULL DEFAULT NULL` |  |
-| `type_id` | `bigint NOT NULL` |  |
-| `template_id` | `bigint NULL DEFAULT NULL` |  |
-| `group_id` | `bigint NOT NULL` |  |
-| `enable` | `tinyint NOT NULL` |  |
-| `status` | `tinyint NOT NULL` |  |
-| `protocol_id` | `bigint NOT NULL` |  |
-| `endpoint` | `varchar(20) NOT NULL` |  |
-| `endpoint_bkp` | `varchar(20) NULL DEFAULT NULL` |  |
-| `rack` | `int NOT NULL` |  |
-| `slot` | `int NOT NULL` |  |
-| `scan_cycle` | `int NOT NULL DEFAULT 1000` |  |
-| `template_last_sync_version` | `int NULL DEFAULT NULL` |  |
-| `template_sync_time` | `datetime NULL DEFAULT NULL` |  |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` | 创建者 |
-| `create_time` | `datetime NULL DEFAULT NULL` |  |
-| `update_user` | `varchar(20) NULL DEFAULT NULL` | 更新者 |
-| `update_time` | `datetime NULL DEFAULT NULL` |  |
-| `variable_config_version` | `int UNSIGNED NOT NULL DEFAULT 1` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_device_device_code`(`device_code` ASC) USING BTREE`
-- `INDEX `type_id`(`type_id` ASC) USING BTREE`
-- `INDEX `group_id`(`group_id` ASC) USING BTREE`
-- `INDEX `protocol_id`(`protocol_id` ASC) USING BTREE`
-- `INDEX `idx_device_template_id`(`template_id` ASC) USING BTREE`
-- `CONSTRAINT `device_ibfk_1` FOREIGN KEY (`type_id`) REFERENCES `device_type` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-- `CONSTRAINT `device_ibfk_2` FOREIGN KEY (`group_id`) REFERENCES `device_group` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-- `CONSTRAINT `device_ibfk_3` FOREIGN KEY (`protocol_id`) REFERENCES `comm_protocol` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_device_template` FOREIGN KEY (`template_id`) REFERENCES `variable_template` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `device_point_group`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint UNSIGNED NOT NULL AUTO_INCREMENT` |  |
-| `device_id` | `bigint UNSIGNED NOT NULL` |  |
-| `group_no` | `int UNSIGNED NOT NULL` |  |
-| `group_code` | `varchar(16) NOT NULL` |  |
-| `group_name` | `varchar(64) NULL DEFAULT NULL` |  |
-| `max_point_count` | `int UNSIGNED NOT NULL DEFAULT 3072` |  |
-| `active_point_count` | `int UNSIGNED NOT NULL DEFAULT 0` |  |
-| `disabled_point_count` | `int UNSIGNED NOT NULL DEFAULT 0` |  |
-| `deleted_point_count` | `int UNSIGNED NOT NULL DEFAULT 0` |  |
-| `used_column_count` | `int UNSIGNED NOT NULL DEFAULT 0` |  |
-| `next_column_index` | `int UNSIGNED NOT NULL DEFAULT 1` |  |
-| `status` | `varchar(16) NOT NULL DEFAULT 'active'` |  |
-| `config_version` | `int UNSIGNED NOT NULL DEFAULT 1` |  |
-| `create_user` | `varchar(64) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_user` | `varchar(64) NULL DEFAULT NULL` |  |
-| `update_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_device_group`(`device_id` ASC, `group_code` ASC) USING BTREE`
-- `INDEX `idx_device_id`(`device_id` ASC) USING BTREE`
-
-#### `device_variable`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `device_id` | `bigint NOT NULL` |  |
-| `point_group_id` | `bigint UNSIGNED NULL DEFAULT NULL` |  |
-| `group_index` | `int UNSIGNED NULL DEFAULT NULL` |  |
-| `td_column_name` | `varchar(8) NULL DEFAULT NULL` |  |
-| `enable` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `deleted` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `var_seq` | `int` | NO |  | UNI | 点位业务序号；同设备内唯一 |
-| `var_name` | `varchar(50) NOT NULL` |  |
-| `io_type` | `varchar(10) NULL DEFAULT NULL` |  |
-| `var_type` | `varchar(20) NOT NULL` |  |
-| `var_address` | `varchar(50) NOT NULL` |  |
-| `var_offset` | `int NULL DEFAULT NULL` |  |
-| `var_bit` | `int NULL DEFAULT NULL` | 位偏移 |
-| `unit_id` | `bigint NULL DEFAULT NULL` |  |
-| `description` | `varchar(255) NULL DEFAULT NULL` | 描述 |
-| `scan_rate` | `int NULL DEFAULT NULL` |  |
-| `is_alarm` | `tinyint NOT NULL` |  |
-| `is_storage` | `tinyint NOT NULL` |  |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` | 创建者 |
-| `create_time` | `datetime NULL DEFAULT NULL` |  |
-| `update_user` | `varchar(20) NULL DEFAULT NULL` | 更新者 |
-| `update_time` | `datetime NULL DEFAULT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_device_variable_device_var_address`(`device_id` ASC, `var_address` ASC) USING BTREE`
-- `UNIQUE INDEX `uq_device_variable_device_var_seq`(`device_id` ASC, `var_seq` ASC) USING BTREE`
-- `INDEX `idx_device_variable_device_id`(`device_id` ASC) USING BTREE`
-- `INDEX `idx_device_variable_scan_rate`(`scan_rate` ASC) USING BTREE`
-- `INDEX `idx_device_variable_is_alarm`(`is_alarm` ASC) USING BTREE`
-- `INDEX `idx_device_variable_unit_id`(`unit_id` ASC) USING BTREE`
-- `INDEX `idx_point_group_id`(`point_group_id` ASC) USING BTREE`
-- `INDEX `idx_group_deleted`(`point_group_id` ASC, `deleted` ASC, `enable` ASC) USING BTREE`
-- `CONSTRAINT `fk_device_variable_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_device_variable_unit` FOREIGN KEY (`unit_id`) REFERENCES `unit_dict` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `unit_dict`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `unit_code` | `varchar(32) NOT NULL` |  |
-| `unit_symbol` | `varchar(20) NOT NULL DEFAULT ''` |  |
-| `unit_name` | `varchar(50) NOT NULL` |  |
-| `unit_category` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `description` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `update_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_unit_dict_unit_code`(`unit_code` ASC) USING BTREE`
-- `UNIQUE INDEX `uq_unit_dict_unit_symbol`(`unit_symbol` ASC) USING BTREE`
-
-#### `variable_template`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `template_code` | `varchar(50) NOT NULL` |  |
-| `template_name` | `varchar(100) NOT NULL` |  |
-| `device_type_id` | `bigint NOT NULL` |  |
-| `version_no` | `int NOT NULL DEFAULT 1` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `description` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `update_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_variable_template_template_code`(`template_code` ASC) USING BTREE`
-- `INDEX `idx_variable_template_device_type_id`(`device_type_id` ASC) USING BTREE`
-- `INDEX `idx_variable_template_enabled`(`enabled` ASC) USING BTREE`
-- `CONSTRAINT `fk_variable_template_device_type` FOREIGN KEY (`device_type_id`) REFERENCES `device_type` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-
-#### `template_variable`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `template_id` | `bigint NOT NULL` |  |
-| `var_seq` | `int NOT NULL` |  |
-| `var_name` | `varchar(50) NOT NULL` |  |
-| `io_type` | `varchar(10) NOT NULL` |  |
-| `var_type` | `varchar(20) NOT NULL` |  |
-| `var_address` | `varchar(20) NOT NULL` |  |
-| `var_offset` | `int NULL DEFAULT NULL` |  |
-| `var_bit` | `int NULL DEFAULT NULL` |  |
-| `unit_id` | `bigint NULL DEFAULT NULL` |  |
-| `description` | `varchar(255) NULL DEFAULT NULL` |  |
-| `scan_rate` | `int NULL DEFAULT NULL` |  |
-| `is_alarm` | `tinyint NOT NULL` |  |
-| `is_storage` | `tinyint NOT NULL` |  |
-| `create_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NULL DEFAULT NULL` |  |
-| `update_user` | `varchar(20) NULL DEFAULT NULL` |  |
-| `update_time` | `datetime NULL DEFAULT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_template_variable_template_var_address`(`template_id` ASC, `var_address` ASC) USING BTREE`
-- `UNIQUE INDEX `uq_template_variable_template_var_seq`(`template_id` ASC, `var_seq` ASC) USING BTREE`
-- `INDEX `idx_template_variable_template_id`(`template_id` ASC) USING BTREE`
-- `INDEX `idx_template_variable_scan_rate`(`scan_rate` ASC) USING BTREE`
-- `INDEX `idx_template_variable_is_alarm`(`is_alarm` ASC) USING BTREE`
-- `INDEX `idx_template_variable_unit_id`(`unit_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_template_variable_template` FOREIGN KEY (`template_id`) REFERENCES `variable_template` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_template_variable_unit` FOREIGN KEY (`unit_id`) REFERENCES `unit_dict` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `cross_db_task`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `task_no` | `varchar(64) NOT NULL` |  |
-| `biz_type` | `varchar(32) NOT NULL` |  |
-| `biz_id` | `bigint NOT NULL` |  |
-| `action_type` | `varchar(64) NOT NULL` |  |
-| `payload_json` | `json NOT NULL` |  |
-| `status` | `varchar(20) NOT NULL DEFAULT 'pending'` |  |
-| `retry_count` | `int NOT NULL DEFAULT 0` |  |
-| `next_retry_time` | `datetime NULL DEFAULT NULL` |  |
-| `last_error` | `varchar(1000) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_cross_db_task_task_no`(`task_no` ASC) USING BTREE`
-- `INDEX `idx_cross_db_task_biz`(`biz_type` ASC, `biz_id` ASC) USING BTREE`
-- `INDEX `idx_cross_db_task_status_retry`(`status` ASC, `next_retry_time` ASC) USING BTREE`
-
-### 8.2 告警域
-
-#### `alarm_level`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `level_code` | `varchar(10) NOT NULL` |  |
-| `level_name` | `varchar(10) NOT NULL` |  |
-| `severity` | `tinyint NOT NULL` |  |
-| `color` | `varchar(16) NOT NULL DEFAULT ''` |  |
-| `sort` | `int NOT NULL DEFAULT 1` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `icon` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `description` | `varchar(50) NOT NULL DEFAULT ''` |  |
-| `create_by` | `varchar(10) NOT NULL DEFAULT 'system'` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_by` | `varchar(10) NOT NULL DEFAULT 'system'` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_alarm_level_level_code`(`level_code` ASC) USING BTREE`
-- `INDEX `idx_alarm_level_severity`(`severity` ASC) USING BTREE`
-- `INDEX `idx_alarm_level_enabled_sort`(`enabled` ASC, `sort` ASC) USING BTREE`
-
-#### `alarm_rule`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `rule_code` | `varchar(64) NOT NULL` |  |
-| `rule_name` | `varchar(128) NOT NULL` |  |
-| `device_id` | `bigint NULL DEFAULT NULL` |  |
-| `point_id` | `bigint NULL DEFAULT NULL` |  |
-| `alarm_type` | `varchar(32) NOT NULL` |  |
-| `level_id` | `bigint NOT NULL` |  |
-| `compare_op` | `varchar(16) NULL DEFAULT NULL` |  |
-| `threshold_value` | `varchar(128) NULL DEFAULT NULL` |  |
-| `recover_value` | `varchar(128) NULL DEFAULT NULL` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `description` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `deadband_value` | `decimal(20, 6) NULL DEFAULT NULL` |  |
-| `hold_seconds` | `int NOT NULL DEFAULT 0` |  |
-| `message_template` | `varchar(255) NULL DEFAULT NULL` |  |
-| `threshold_value_num` | `decimal(20, 6) NULL DEFAULT NULL` |  |
-| `recover_value_num` | `decimal(20, 6) NULL DEFAULT NULL` |  |
-| `extra_json` | `json NULL` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_alarm_rule_rule_code`(`rule_code` ASC) USING BTREE`
-- `INDEX `idx_alarm_rule_device_point_enabled`(`device_id` ASC, `point_id` ASC, `enabled` ASC) USING BTREE`
-- `INDEX `idx_alarm_rule_alarm_type_enabled`(`alarm_type` ASC, `enabled` ASC) USING BTREE`
-- `INDEX `idx_alarm_rule_level_enabled`(`level_id` ASC, `enabled` ASC) USING BTREE`
-- `INDEX `fk_alarm_rule_point`(`point_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_alarm_rule_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_rule_level` FOREIGN KEY (`level_id`) REFERENCES `alarm_level` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_rule_point` FOREIGN KEY (`point_id`) REFERENCES `device_variable` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `alarm_record`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `alarm_no` | `varchar(64) NOT NULL` |  |
-| `rule_id` | `bigint NULL DEFAULT NULL` |  |
-| `device_id` | `bigint NULL DEFAULT NULL` |  |
-| `device_code` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `device_name` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `device_type_code` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `point_id` | `bigint NULL DEFAULT NULL` |  |
-| `point_code` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `point_name` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `alarm_type` | `varchar(32) NOT NULL` |  |
-| `level_code` | `varchar(32) NOT NULL` |  |
-| `severity` | `tinyint NOT NULL` |  |
-| `status` | `varchar(32) NOT NULL` |  |
-| `alarm_value` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `threshold_value` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `content` | `varchar(500) NOT NULL` |  |
-| `rule_name_snapshot` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `level_name_snapshot` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `alarm_value_num` | `decimal(20, 6) NULL DEFAULT NULL` |  |
-| `threshold_value_num` | `decimal(20, 6) NULL DEFAULT NULL` |  |
-| `occur_count` | `int NOT NULL DEFAULT 1` |  |
-| `start_time` | `datetime NOT NULL` |  |
-| `end_time` | `datetime NULL DEFAULT NULL` |  |
-| `ack_time` | `datetime NULL DEFAULT NULL` |  |
-| `ack_by` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `ack_user_id` | `bigint NULL DEFAULT NULL` |  |
-| `recover_time` | `datetime NULL DEFAULT NULL` |  |
-| `trace_id` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `extra_json` | `json NULL` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_alarm_record_alarm_no`(`alarm_no` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_start_time`(`start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_device_start_time`(`device_id` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_level_start_time`(`level_code` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_alarm_type_start_time`(`alarm_type` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_status_start_time`(`status` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_device_type_start_time`(`device_type_code` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `idx_alarm_record_rule_start_time`(`rule_id` ASC, `start_time` ASC) USING BTREE`
-- `INDEX `fk_alarm_record_point`(`point_id` ASC) USING BTREE`
-- `INDEX `fk_alarm_record_ack_user`(`ack_user_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_alarm_record_ack_user` FOREIGN KEY (`ack_user_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_record_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_record_point` FOREIGN KEY (`point_id`) REFERENCES `device_variable` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_record_rule` FOREIGN KEY (`rule_id`) REFERENCES `alarm_rule` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `alarm_active`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `record_id` | `bigint NOT NULL` |  |
-| `rule_id` | `bigint NULL DEFAULT NULL` |  |
-| `device_id` | `bigint NULL DEFAULT NULL` |  |
-| `device_code` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `device_name` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `device_type_code` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `point_id` | `bigint NULL DEFAULT NULL` |  |
-| `point_name` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `alarm_type` | `varchar(32) NOT NULL` |  |
-| `level_code` | `varchar(32) NOT NULL` |  |
-| `severity` | `tinyint NOT NULL` |  |
-| `status` | `varchar(32) NOT NULL` |  |
-| `content` | `varchar(500) NOT NULL DEFAULT ''` |  |
-| `alarm_value` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `start_time` | `datetime NOT NULL` |  |
-| `latest_time` | `datetime NOT NULL` |  |
-| `ack_time` | `datetime NULL DEFAULT NULL` |  |
-| `ack_by` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `extra_json` | `json NULL` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_alarm_active_record_id`(`record_id` ASC) USING BTREE`
-- `INDEX `idx_alarm_active_device_id`(`device_id` ASC) USING BTREE`
-- `INDEX `idx_alarm_active_level_code`(`level_code` ASC) USING BTREE`
-- `INDEX `idx_alarm_active_status`(`status` ASC) USING BTREE`
-- `INDEX `idx_alarm_active_latest_time`(`latest_time` ASC) USING BTREE`
-- `INDEX `fk_alarm_active_rule`(`rule_id` ASC) USING BTREE`
-- `INDEX `fk_alarm_active_point`(`point_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_alarm_active_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_active_point` FOREIGN KEY (`point_id`) REFERENCES `device_variable` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_active_record` FOREIGN KEY (`record_id`) REFERENCES `alarm_record` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_alarm_active_rule` FOREIGN KEY (`rule_id`) REFERENCES `alarm_rule` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-### 8.3 RBAC 权限域
-
-#### `sys_user`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `user_name` | `varchar(64) NOT NULL` |  |
-| `password_hash` | `varchar(255) NOT NULL` |  |
-| `nick_name` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `email` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `phone` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `gender` | `varchar(16) NOT NULL DEFAULT 'unknown'` |  |
-| `avatar` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `status` | `varchar(16) NOT NULL DEFAULT '1'` |  |
-| `last_login_time` | `datetime NULL DEFAULT NULL` |  |
-| `last_login_ip` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `create_by` | `varchar(64) NOT NULL DEFAULT 'system'` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_by` | `varchar(64) NOT NULL DEFAULT 'system'` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-| `deleted` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_user_user_name`(`user_name` ASC) USING BTREE`
-
-#### `sys_role`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `role_code` | `varchar(64) NOT NULL` |  |
-| `role_name` | `varchar(64) NOT NULL` |  |
-| `description` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `sort` | `int NOT NULL DEFAULT 1` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_role_role_code`(`role_code` ASC) USING BTREE`
-
-#### `sys_user_role`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `user_id` | `bigint NOT NULL` |  |
-| `role_id` | `bigint NOT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_user_role_user_role`(`user_id` ASC, `role_id` ASC) USING BTREE`
-- `INDEX `idx_sys_user_role_user_id`(`user_id` ASC) USING BTREE`
-- `INDEX `idx_sys_user_role_role_id`(`role_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_user_role_role` FOREIGN KEY (`role_id`) REFERENCES `sys_role` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_sys_user_role_user` FOREIGN KEY (`user_id`) REFERENCES `sys_user` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-
-#### `sys_menu`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `parent_id` | `bigint NULL DEFAULT NULL` |  |
-| `name` | `varchar(128) NOT NULL` |  |
-| `path` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `component` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `title_key` | `varchar(255) NOT NULL` |  |
-| `icon` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `menu_type` | `varchar(32) NOT NULL DEFAULT 'menu'` |  |
-| `link` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `is_iframe` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `keep_alive` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `is_hide` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `is_hide_tab` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `fixed_tab` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `active_path` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `is_full_page` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `sort` | `int NOT NULL DEFAULT 1` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_menu_name`(`name` ASC) USING BTREE`
-- `INDEX `idx_sys_menu_parent_id`(`parent_id` ASC) USING BTREE`
-- `INDEX `idx_sys_menu_sort`(`sort` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_menu_parent` FOREIGN KEY (`parent_id`) REFERENCES `sys_menu` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-
-#### `sys_permission`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `permission_code` | `varchar(128) NOT NULL` |  |
-| `permission_name` | `varchar(128) NOT NULL` |  |
-| `permission_type` | `varchar(32) NOT NULL DEFAULT 'action'` |  |
-| `menu_id` | `bigint NULL DEFAULT NULL` |  |
-| `auth_mark` | `varchar(128) NOT NULL DEFAULT ''` |  |
-| `description` | `text NOT NULL` |  |
-| `sort` | `int NOT NULL DEFAULT 1` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_permission_permission_code`(`permission_code` ASC) USING BTREE`
-- `INDEX `idx_sys_permission_menu_id`(`menu_id` ASC) USING BTREE`
-- `INDEX `idx_sys_permission_type`(`permission_type` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_permission_menu` FOREIGN KEY (`menu_id`) REFERENCES `sys_menu` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `sys_role_menu`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `role_id` | `bigint NOT NULL` |  |
-| `menu_id` | `bigint NOT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_role_menu_role_menu`(`role_id` ASC, `menu_id` ASC) USING BTREE`
-- `INDEX `idx_sys_role_menu_role_id`(`role_id` ASC) USING BTREE`
-- `INDEX `idx_sys_role_menu_menu_id`(`menu_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_role_menu_menu` FOREIGN KEY (`menu_id`) REFERENCES `sys_menu` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_sys_role_menu_role` FOREIGN KEY (`role_id`) REFERENCES `sys_role` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-
-#### `sys_role_permission`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `role_id` | `bigint NOT NULL` |  |
-| `permission_id` | `bigint NOT NULL` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `UNIQUE INDEX `uq_sys_role_permission_role_permission`(`role_id` ASC, `permission_id` ASC) USING BTREE`
-- `INDEX `idx_sys_role_permission_role_id`(`role_id` ASC) USING BTREE`
-- `INDEX `idx_sys_role_permission_permission_id`(`permission_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_role_permission_permission` FOREIGN KEY (`permission_id`) REFERENCES `sys_permission` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_sys_role_permission_role` FOREIGN KEY (`role_id`) REFERENCES `sys_role` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-
-#### `sys_data_permission`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `role_id` | `bigint NOT NULL` |  |
-| `scope_type` | `varchar(32) NOT NULL DEFAULT 'all'` |  |
-| `scope_value` | `varchar(128) NOT NULL DEFAULT '*'` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `INDEX `idx_sys_data_permission_role_id`(`role_id` ASC) USING BTREE`
-- `INDEX `idx_sys_data_permission_scope`(`scope_type` ASC, `scope_value` ASC) USING BTREE`
-- `CONSTRAINT `fk_sys_data_permission_role` FOREIGN KEY (`role_id`) REFERENCES `sys_role` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT`
-
-### 8.4 日志与运维域
-
-#### `operation_log`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `log_time` | `datetime NOT NULL` |  |
-| `operator_id` | `bigint NULL DEFAULT NULL` |  |
-| `operator_name` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `module_name` | `varchar(64) NOT NULL` |  |
-| `action_name` | `varchar(64) NOT NULL` |  |
-| `level` | `varchar(16) NOT NULL` |  |
-| `content` | `varchar(500) NOT NULL` |  |
-| `detail_json` | `json NULL` |  |
-| `request_id` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `ip` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `user_agent` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `biz_type` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `biz_id` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `duration_ms` | `int NULL DEFAULT NULL` |  |
-| `result_status` | `varchar(32) NOT NULL DEFAULT ''` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `INDEX `idx_operation_log_log_time`(`log_time` ASC) USING BTREE`
-- `INDEX `idx_operation_log_level_log_time`(`level` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_operation_log_operator_log_time`(`operator_id` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_operation_log_module_log_time`(`module_name` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_operation_log_request_id`(`request_id` ASC) USING BTREE`
-- `INDEX `idx_operation_log_result_log_time`(`result_status` ASC, `log_time` ASC) USING BTREE`
-- `CONSTRAINT `fk_operation_log_operator` FOREIGN KEY (`operator_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `system_log`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `log_time` | `datetime NOT NULL` |  |
-| `level` | `varchar(16) NOT NULL` |  |
-| `log_type` | `varchar(16) NOT NULL` |  |
-| `source` | `varchar(64) NOT NULL` |  |
-| `device_id` | `bigint NULL DEFAULT NULL` |  |
-| `device_code` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `point_id` | `bigint NULL DEFAULT NULL` |  |
-| `host_name` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `service_name` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `content` | `varchar(500) NOT NULL` |  |
-| `detail_json` | `json NULL` |  |
-| `trace_id` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `exception_stack` | `text NULL` |  |
-| `elapsed_ms` | `int NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `INDEX `idx_system_log_log_time`(`log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_level_log_time`(`level` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_log_type_log_time`(`log_type` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_device_log_time`(`device_id` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_trace_id`(`trace_id` ASC) USING BTREE`
-- `INDEX `fk_system_log_point`(`point_id` ASC) USING BTREE`
-- `INDEX `idx_system_log_source_log_time`(`source` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_service_log_time`(`service_name` ASC, `log_time` ASC) USING BTREE`
-- `INDEX `idx_system_log_device_code_log_time`(`device_code` ASC, `log_time` ASC) USING BTREE`
-- `CONSTRAINT `fk_system_log_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_system_log_point` FOREIGN KEY (`point_id`) REFERENCES `device_variable` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `log_retention_policy`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL` |  |
-| `enabled` | `tinyint(1) NOT NULL DEFAULT 1` |  |
-| `retention_days` | `int NOT NULL DEFAULT 7` |  |
-| `max_total_mb` | `int NOT NULL DEFAULT 1024` |  |
-| `cleanup_time` | `varchar(8) NOT NULL DEFAULT '03:00'` |  |
-| `capacity_check_interval_minutes` | `int NOT NULL DEFAULT 30` |  |
-| `batch_size` | `int NOT NULL DEFAULT 5000` |  |
-| `debug_db_enabled` | `tinyint(1) NOT NULL DEFAULT 0` |  |
-| `debug_enabled_until` | `datetime NULL DEFAULT NULL` |  |
-| `debug_reason` | `varchar(255) NOT NULL DEFAULT ''` |  |
-| `debug_enabled_by_id` | `bigint NULL DEFAULT NULL` |  |
-| `debug_enabled_by_name` | `varchar(64) NOT NULL DEFAULT ''` |  |
-| `last_cleanup_time` | `datetime NULL DEFAULT NULL` |  |
-| `last_cleanup_result_json` | `json NULL` |  |
-| `update_by_id` | `bigint NULL DEFAULT NULL` |  |
-| `update_by_name` | `varchar(64) NOT NULL DEFAULT 'system'` |  |
-| `create_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP` |  |
-| `update_time` | `datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `INDEX `fk_log_policy_debug_by`(`debug_enabled_by_id` ASC) USING BTREE`
-- `INDEX `fk_log_policy_update_by`(`update_by_id` ASC) USING BTREE`
-- `CONSTRAINT `fk_log_policy_debug_by` FOREIGN KEY (`debug_enabled_by_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-- `CONSTRAINT `fk_log_policy_update_by` FOREIGN KEY (`update_by_id`) REFERENCES `sys_user` (`id`) ON DELETE SET NULL ON UPDATE RESTRICT`
-
-#### `plc_connection_log`
-
-| 字段 | 类型 / 约束 | 说明 |
-|------|-------------|------|
-| `id` | `bigint NOT NULL AUTO_INCREMENT` |  |
-| `device_id` | `bigint NULL DEFAULT NULL` |  |
-| `event_type` | `varchar(20) NULL DEFAULT NULL` |  |
-| `status` | `tinyint NULL DEFAULT NULL` |  |
-| `messsage` | `varchar(255) NULL DEFAULT NULL` |  |
-| `create_time` | `datetime NULL DEFAULT CURRENT_TIMESTAMP` |  |
-
-约束与索引：
-
-- `PRIMARY KEY (`id`) USING BTREE`
-- `INDEX `idx_plc_connection_log_device_id`(`device_id` ASC) USING BTREE`
-- `INDEX `idx_plc_connection_log_create_time`(`create_time` ASC) USING BTREE`
-- `CONSTRAINT `fk_plc_connection_log_device` FOREIGN KEY (`device_id`) REFERENCES `device` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT`
+- `PRIMARY (`device_id`)`
 
 ---
 

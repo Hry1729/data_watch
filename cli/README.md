@@ -11,7 +11,7 @@ DataWatch CLI 是面向运维人员、脚本和 AI Agent 的 Backend 命令行�
 - [CLI 输出契约](../docs/03-数据与契约/契约/CLI输出契约.md)
 - [安装与更新](../docs/04-运维部署/CLI安装与更新.md)
 
-CLI 只访问 Backend API，不直接连接 MySQL、Redis 或 TDengine，也不输出模拟业务数据。
+常规命令只访问 Backend API，不直接连接 MySQL、Redis 或 TDengine，也不输出模拟业务数据。唯一例外是 `plc get`：它直连现场 PLC 读取单点，拓扑解析可只读查询 MySQL（库不可用时降级到本地快照），不写库。
 
 ## 安装和运行
 
@@ -91,8 +91,9 @@ CLI 只使用 `permissions` 做本地预检查，Backend 仍是最终鉴权方�
 | `auth` | 登录、自动/主动刷新、账号信息、能力发现、改密、注销 |
 | `dashboard` | 概览、趋势、类型分布、连接和边缘链路健康 |
 | `devices` | 运行状态、目录查询、增删改、启停、XLSX 导入导出 |
-| `points` | 点位查询、增删改、启停、模板和 XLSX 导入导出 |
+| `points` | 点位查询、增删改、启停、模板和 XLSX 导入导出、存储映射校准（resync） |
 | `realtime` | 设备树、单次读取、有界窗口、WebSocket 可重连订阅 |
+| `plc` | 现场直连 PLC 读取单点（不经平台缓存；仅 S7 MVP，Windows + Python 3.14t） |
 | `history` | query/chart/raw/matrix 和异步导出下载 |
 | `system-alerts` | 基于真实系统日志的 WARN/ERROR/CRITICAL 汇总和列表 |
 | `modules` | Collector、Writer、速率、聚合健康和采集配置 |

@@ -17,7 +17,7 @@ backend 是一个基于 **TurboAPI** 的 ASGI 服务（自定义增强层 `Enhan
 - **安全**：自实现 JWT 鉴权 + RBAC 权限校验；
 - **管理**：设备/点位目录、用户/角色/菜单、系统日志、仪表盘、模块监控。
 
-入口：`backend/app/main.py:726`（`create_app()`）。
+入口：`backend/app/main.py` 的 `create_app()`。
 
 ---
 
@@ -60,8 +60,8 @@ backend/app/
 │   └── routes/          # auth/system/system_manage/catalog/dashboard/
 │                        #   history/log/monitor/module_monitor/perspective
 ├── services/            # 业务逻辑：auth/auth_bootstrap/perspective/history/
-│                        #   dashboard/catalog/monitor/module_monitor/system_manage/
-│                        #   log/tdengine_log/health/ws_push/rate_sampler/task_manager
+│                        #   dashboard/catalog/catalog_reconcile/monitor/module_monitor/
+│                        #   system_manage/log/tdengine_log/health/ws_push/rate_sampler/task_manager
 ├── core/                # security/config/logging/log_writer/log_scheduler/
 │                        #   audit/responses/exceptions/time_utils/status_thresholds
 ├── db/                  # mysql / redis / tdengine 连接封装
@@ -92,8 +92,8 @@ flowchart TD
 
 `backend/app/main.py`。`create_app()` 构建 `EnhancedASGITurboAPI`，挂 CORS 中间件、注册异常处理器、挂载聚合路由、注册两个 WebSocket 端点（ws_push、perspective）。
 
-- **EnhancedASGITurboAPI**（`main.py:272`）：自定义 ASGI `__call__`，分发 lifespan / WebSocket / HTTP；自己实现 CORS 预检、路由匹配、参数绑定（路径/查询/头/体）、依赖解析、异常分发、响应编码。
-- **lifespan**（`main.py:608`）：启动时配置日志、（可选）bootstrap 鉴权 schema、启动日志调度器与速率采样器，并对不安全的 `AUTH_SECRET_KEY` 告警；关闭时按序释放 Redis、采样器、日志调度、TDengine、MySQL。
+- **EnhancedASGITurboAPI**（`main.py` 中同名类）：自定义 ASGI `__call__`，分发 lifespan / WebSocket / HTTP；自己实现 CORS 预检、路由匹配、参数绑定（路径/查询/头/体）、依赖解析、异常分发、响应编码。
+- **lifespan**（`main.py` 中 `lifespan`）：启动时配置日志、（可选）bootstrap 鉴权 schema、启动日志调度器与速率采样器、启动配置自动校准任务 `start_catalog_reconcile()`，并对不安全的 `AUTH_SECRET_KEY` 告警；关闭时按序释放 Redis、采样器、日志调度、校准任务、TDengine、MySQL。
 
 ### 5.2 路由层
 
@@ -153,6 +153,18 @@ flowchart TD
 | `log` / `tdengine_log` / `core.log_scheduler` | 系统日志查询、写入与定时清理 |
 | `dashboard` / `catalog` / `system_manage` | 仪表盘聚合、设备点位目录、用户角色菜单管理 |
 | `task_manager` | 异步导出任务的状态管理 |
+| `catalog_reconcile` | 后台配置校准任务：每 10s 扫描设备配置摘要（`device_config_digest`），对直接 SQL 新增/修改的设备自动补齐派生存储配置并递增 `config_version`；MySQL `GET_LOCK` 多实例互斥，每轮最多校准 20 台，单设备失败日志 60s 限速 |
+
+### 5.9 配置自动校准（直接改库后的派生配置补齐）
+
+`backend/app/services/catalog_reconcile.py` + `backend/app/services/point_resync.py`。
+
+- **触发**：backend 启动 5s 后开始，此后每 10s 一轮。逐设备计算配置内容摘要（设备类型/启用、点位地址/类型/周期/存储/组/列名/启用/删除、分组容量、永久映射），与 `device_config_digest` 中上次校准后的摘要不同才进入校准；摘要不含 `update_time`、在线状态、计数器和 `next_column_index`，避免自增死循环。
+- **校准内容**（auto 模式，只补缺失）：为有效点位补测点组与合法列名、补齐 `point_storage_mapping`、按实际行重算分组计数与 `next_column_index`；有任何变更就递增受影响分组的 `config_version` 与 `device.variable_config_version`。不改共享 `device_type.type_code`、不裁剪列名、不删除/覆盖已有永久映射，冲突只报告。不写 `device_assignment`，未分配节点的新设备仍显示待分配。
+- **并发**：每个设备在事务内 `SELECT ... FOR UPDATE` 锁设备行后复查摘要；写回的是校准前摘要，校准期间 App 的新提交会在下一轮再校准一次。多实例通过 MySQL 命名锁（`datawatch:catalog_reconcile:<database>`）保证同一时刻只有一个扫描器。
+- **联动**：校准有实际写入时发布 `ingest:control:invalidate`（`assignments`、`mappings` 两个 scope）失效 Ingest 控制缓存；collector 由 `config_version` 变化在约 10s 内热加载并产出新流；writer 收到更高 `config_version` 时重载永久映射，新 `(device_type, group_code)` scope 由 60s 周期发现接入。
+- **手动校准**：`GET /api/device-monitor/point/resync?deviceCode=X`（只检查不改库）与 `POST /api/device-monitor/point/resync`（`{"deviceCode": "X"}`，manual 模式：额外去空格、清理孤儿映射，并在有变更时失效 Ingest 控制缓存），均需 `device_monitor:point:update`；CLI 对应 `data-watch points resync --device X [--check]`。
+- 直接 SQL 链路验收见[2026-11-09 直接 SQL 自动补齐验收](../../06-验证记录/2026-11/2026-11-09-直接SQL自动补齐验收.md)。
 
 ---
 
@@ -212,8 +224,8 @@ sequenceDiagram
 | 类别 | 接口 |
 |------|------|
 | 鉴权 | `/api/auth/login`、`/logout`、`/api/user/password/change` |
-| 用户/角色/菜单 | `/api/user`、`/api/role`、`/api/v3/system/menu`（system_manage） |
-| 设备/点位目录 | `/api/device-monitor/device/list`、`/device/summary`、`/point/list`、`/point/latest`、`/import`（catalog） |
+| 用户/角色/菜单 | `/api/user/list`、`/api/role/list`、`/api/v3/system/menus`（system_manage） |
+| 设备/点位目录 | `/api/device-monitor/device/list`、`/device/summary`、`/point/list`、`/point/latest`、`/point/next-seq`、`/point/resync`、`/import`（catalog） |
 | 仪表盘 | `/api/device-monitor/dashboard/*` |
 | 历史 | `/api/device-monitor/history/*`、`/export` |
 | 日志 | `/api/device-monitor/log/*` |
@@ -282,6 +294,7 @@ sequenceDiagram
 
 - 《01-总体设计/系统架构总览》
 - 《02-模块设计/backend-服务分层与实时历史通道》（ASGI 分层、三数据源、RBAC、WS、HistoryService）
+- [分布式节点控制面实现说明](分布式节点控制面实现说明.md)（节点注册、设备分配与控制缓存失效）
 - 《02-模块设计/采集-collector》《入库-writer》（数据生产侧）
 - 《02-模块设计/Web前端-frontend》《桌面端-app》（消费侧）
 - 《03-数据与契约/契约/API契约》《WebSocket协议》《数据库设计》

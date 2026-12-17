@@ -108,11 +108,11 @@ flowchart TD
 
 `agent/app/services/process_manager.py`。公共监管内核管控本角色模块：
 
-- **start**（`process_manager.py:143`）：校验未在运行（PID 文件 + 存活校验）后，用 `spec.args + extra_args` 启动；`extra_args`（如 `--config`/`--port-mapping`）由 agent 运行期编排拼入、不写回 config。
-- **stop**（`process_manager.py:201`）：写 `shutdown_flag` 让子进程优雅退出，轮询超时后 `force_stop`。
+- **start**（`ProcessManager.start`）：校验未在运行（PID 文件 + 存活校验）后，用 `spec.args + extra_args` 启动；`extra_args`（如 `--config`/`--port-mapping`）由 agent 运行期编排拼入、不写回 config。
+- **stop**（`ProcessManager.stop`）：写 `shutdown_flag` 让子进程优雅退出，轮询超时后 `force_stop`。
 - **restart**：stop + start，并原子递增持久化 `restart_count`（`state/process_state.json`）。
 - **status**：基于 PID 文件与 `verify_alive` 返回 running/stopped/crashed。
-- **health_check_loop**（`process_manager.py:377`，2s）：崩溃检测 + CPU 采样。**CPU 归一化**：`cpu_percent / 逻辑核数`，换算为占整机 0–100%（`_sample_cpu` `process_manager.py:341`，复用同一 psutil.Process 对象做增量）。
+- **health_check_loop**（`ProcessManager.health_check_loop`，2s）：崩溃检测 + CPU 采样。**CPU 归一化**：`cpu_percent / 逻辑核数`，换算为占整机 0–100%（`ProcessManager._sample_cpu`，复用同一 psutil.Process 对象做增量）。
 
 边缘角色启动 Collector 或 Uploader 前先确保 Storage 已运行且 `/healthz` 可达；单独停止 Storage 时必须先停止依赖它的 Collector/Uploader，避免界面显示运行而数据无法持久化或更新状态。
 
@@ -129,7 +129,7 @@ flowchart TD
 - **双根**：`install_root()`（只读，exe 所在）与 `data_root()`（可写，config.toml 与运行目录），均优先取环境变量 `DATAWATCH_INSTALL_ROOT` / `DATAWATCH_DATA_ROOT`（由安装器/NSSM 注入），缺失时按 frozen/dev 推导。
 - **config.toml** 落 `data_root`（默认 `C:\ProgramData\DataWatch`），原子写（tmp + fsync + replace）。
 - **module_paths**：exe 在 `install_root/<name>/`，工作目录在 `data_root/<name>`——config.toml 不存绝对路径，按目标机动态派生。
-- **DPAPI 凭据**：redis/mysql/tdengine 三段口令以 `password_enc`（DPAPI 密文）保存，`apply_db_patch`（`config.py:98`）做增量更新（无 password 键保留原值、空串报错、非空则加密）。
+- **DPAPI 凭据**：redis/mysql/tdengine 三段口令以 `password_enc`（DPAPI 密文）保存，`config.py` 的 `apply_db_patch` 做增量更新（无 password 键保留原值、空串报错、非空则加密）。
 
 ### 5.5 安全与凭据下发
 
@@ -189,7 +189,7 @@ sequenceDiagram
 
 ## 8. 配置说明
 
-`config.toml`（落 data_root，DPAPI 加密）默认结构（`config.py:123`）：
+`config.toml`（落 data_root，DPAPI 加密）默认结构（`config.py` 默认配置）：
 
 - `[agent]`：host/port（默认 7070）、jwt_secret、jwt_expire_hours、bootstrap_done、log_level、runtime_dir；
 - `[redis]`/`[mysql]`/`[tdengine]`：host/port/user/database + `password_enc`；
