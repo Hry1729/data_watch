@@ -64,6 +64,7 @@ class VariableConfig:
     var_seq: int = 0  # canonical TDengine point sequence
     group_code: str = "g001"  # 所属点位分组编码，来自 device_point_group.group_code
     group_config_version: int = 1  # device_point_group.config_version，用于 Redis Stream 版本对齐 writer
+    fault_code: Optional[str] = None  # 关键故障位编码；空则不产生独立故障事件
 
 
 @dataclass

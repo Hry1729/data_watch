@@ -392,13 +392,20 @@ class WsPushManager:
             try:
                 client = await get_redis_client()
                 pubsub = client.pubsub()
-                await pubsub.subscribe("rt:change")
+                await pubsub.subscribe("rt:change", "dw:fault:notify")
                 while self._subscribers:
                     message = await pubsub.get_message(
                         ignore_subscribe_messages=True,
                         timeout=1.0,
                     )
-                    if message is not None:
+                    if message is None:
+                        continue
+                    channel = message.get("channel")
+                    if isinstance(channel, bytes):
+                        channel = channel.decode("utf-8")
+                    if channel == "dw:fault:notify":
+                        await self._notify_fault(message.get("data"))
+                    else:
                         self._notify_change(message.get("data"))
             except asyncio.CancelledError:
                 break
@@ -411,6 +418,25 @@ class WsPushManager:
                         await pubsub.aclose()
                     except Exception:
                         pass
+
+    async def _notify_fault(self, raw: Any) -> None:
+        """把完整故障事件推给已订阅该设备的 WebSocket。不回读 rt:latest。"""
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        event = payload.get("event") if isinstance(payload.get("event"), dict) else payload
+        device = str(event.get("device_id") or event.get("device_code") or "")
+        if not device:
+            return
+        message = {"type": "diagnosis.alarm", "event": event}
+        for key in list(self._subscribers):
+            if key[0] == device:
+                await self._broadcast(key, message)
 
     def _notify_change(self, raw: Any) -> None:
         try:
