@@ -375,6 +375,8 @@ sequenceDiagram
 
 每轮以一次完整快照为权威，刷新内存配置、OPC DA 映射器与接入元数据；单台失败不中断整轮。
 
+直接 SQL 新增/修改设备与点位时，backend 后台任务（`catalog_reconcile`，每 10s）会先补齐测点组、列名与永久映射并递增 `config_version`，collector 的 10s 热更新轮询随之加载新设备；若点位列名缺失或非法，先执行 `data-watch points resync --device X` 校准。
+
 ### 6.3 协议分流
 
 ```mermaid

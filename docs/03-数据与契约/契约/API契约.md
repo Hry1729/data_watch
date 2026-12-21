@@ -171,16 +171,21 @@ pageNo=1&pageSize=20
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| GET/POST | `/api/user` | 用户列表/新增；创建请求不携带 password，由服务端生成一次性临时密码 |
+| GET | `/api/user/list` | 用户列表（分页） |
+| POST | `/api/user` | 新增用户；创建请求不携带 password，由服务端生成一次性临时密码 |
 | GET/PUT/DELETE | `/api/user/{id}` | 用户详情/更新/删除 |
 | PATCH | `/api/user/{id}/status` | 启停用户 |
 | PATCH | `/api/user/{id}/password/reset` | 重置密码；请求体必须为 `{}`，返回一次性临时密码 |
-| GET/POST | `/api/role` | 角色列表/新增 |
+| GET | `/api/role/list`、`/api/role/options` | 角色列表 / 角色下拉选项 |
+| POST | `/api/role` | 新增角色 |
 | GET/PUT/DELETE | `/api/role/{id}` | 角色详情/更新/删除 |
 | PATCH | `/api/role/{id}/status` | 启停角色 |
-| GET/POST | `/api/v3/system/menu` | 菜单树/新增菜单 |
+| GET/PUT | `/api/role/{id}/grant` | 查询/保存角色授权（`dataScopes` 语义见下） |
+| GET | `/api/v3/system/menus`、`/api/v3/system/menus/admin` | 当前用户菜单 / 管理端完整菜单树 |
+| POST | `/api/v3/system/menu` | 新增菜单 |
 | PUT/DELETE | `/api/v3/system/menu/{id}` | 更新/删除菜单 |
-| POST | `/api/v3/system/menu/{id}/permissions` | 维护菜单权限 |
+| GET/POST | `/api/v3/system/menu/{id}/permissions` | 查询/新增菜单权限 |
+| PUT/DELETE | `/api/v3/system/menu/{id}/permissions/{permission_id}` | 更新/删除菜单权限 |
 
 字段注意：角色编码字段为 `role_code`。
 
@@ -210,6 +215,7 @@ pageNo=1&pageSize=20
 | `/dashboard/recent-events` | 最近事件 |
 | `/dashboard/trend` | 趋势 |
 | `/dashboard/device-connection-health` | 连接健康 |
+| `/dashboard/edge-pipeline-health` | 边缘链路健康 |
 | `/dashboard/alarm-distribution` | 告警分布 |
 
 `/dashboard/trend` 对慢查询设有限时。超时返回 HTTP 504；TDengine 查询或告警统计不可用时返回 HTTP 503，调用方应显示失败并提供重试，不能把错误当作零值趋势。相同查询参数的成功结果在服务进程内短时缓存 30 秒。
@@ -219,17 +225,22 @@ pageNo=1&pageSize=20
 | 路径 | 用途 |
 |------|------|
 | `/driver/list`、`/driver/options` | 驱动与协议选项 |
+| `/driver/register`、`/driver/uninstall`、`/driver/uninstall-status` | 驱动注册/卸载/卸载状态（管理端） |
 | `/device/list`、`/device/{id}`、`/device`、`/device/batch` | 设备查询/详情/CRUD/批量操作 |
-| `/device/import`、`/device/export`、`/device/group-tree` | 设备导入导出/树 |
 | `/device/query`（POST） | 与 `/device/list` 相同的筛选与分页，参数放在请求体，桌面端按设备 ID 集合查询时使用（支持 `deviceIds` 与精确匹配筛选） |
-| `/device/types` | 设备类型列表，可按 `deviceIds` 限定 |
-| `/device/type-options` | 设备类型字典，供新增/编辑设备下拉，不依赖已有设备 |
+| `/device/types`、`/device/type-options` | 设备类型列表（可按 `deviceIds` 限定）/ 新增编辑设备下拉字典（不依赖已有设备） |
+| `/device/import`、`/device/export`、`/device/group-tree` | 设备导入导出/树 |
 | `/device/summary` | 按设备基础筛选条件返回 `total`、`onlineCount`、`offlineCount`、`unstableCount`、`disabledCount` |
+| `/device/{device_code}/variables` | 某设备的点位变量（可按 `group_code` 过滤） |
 | `/point/list`、`/point/{id}`、`/point`、`/point/batch` | 点位查询/详情/CRUD/批量操作 |
+| `/point/query` | 按查询条件检索点位（POST） |
 | `/point/import`、`/point/import/template`、`/point/export`、`/point/device-tree` | 点位导入导出/树 |
 | `/point/latest` | 批量读取指定点位的 Redis 最新值与采集时间 |
-| `/point/next-seq?deviceId=` | 所选设备下一个可用点位序号（含已删除点位占用的序号），需 `device_monitor:point:view` |
-| `/point/resync`（GET / POST） | 直接改库后校准一台设备的存储映射，见下文 |
+| `/point/next-seq?deviceId=` | 所选设备下一个可用 `var_seq`（含已删除点位占用的序号），需 `device_monitor:point:view` |
+| `GET /point/resync` | 只检查不改库，列出该设备存储映射需要校准的地方，查询参数 `deviceCode` |
+| `POST /point/resync` | 按 `device_variable` 校准一台设备的派生存储配置（请求体 `{"deviceCode": "..."}`），成功后失效 Ingest 控制缓存 |
+
+`GET/POST /point/resync` 需 `device_monitor:point:update` 权限，操作幂等：只补缺失项并修正 `td_column_name` 空格，保留已有 ID、地址和列名；列名被其它点占用时只报告冲突、不覆盖。
 
 `GET /device/list` 可传 `includeSummary=false`：此时无 `connectStatus` 筛选时先分页，再只查询当前页的采集活动时间；默认保留原有统计行为。`GET /device/summary` 使用与设备列表相同的 `keyword`、`deviceType`、`deviceCode`、`deviceName`、`deviceStatus` 基础筛选，不接收连接状态筛选，因此状态分布统计与连接状态列表筛选分开。两者均需 `device_monitor:device:view` 权限。
 
@@ -252,7 +263,7 @@ pageNo=1&pageSize=20
 | `/monitor/device-tree` | 监控设备树 |
 | `/monitor/point-resolve` | 按 IO 地址/点位名称解析业务点位，可带设备现场名称提示 |
 | `/monitor/realtime-init` | 实时初始快照 |
-| `/realtime-window` | 短窗口历史 |
+| `/monitor/realtime-window`、`/realtime-window` | 短窗口历史 |
 | `/device/{device_code}/point-groups` | 某设备点位分组 |
 
 #### 历史数据
@@ -299,6 +310,8 @@ pageNo=1&pageSize=20
 | `/module-monitor/collector` | collector 数据链路指标 |
 | `/module-monitor/writer` | writer 队列、pending、DLQ、入库指标 |
 | `/module-monitor/rates` | 采集/入库速率趋势 |
+| `/module-monitor/device-status` | 设备采集状态 |
+| `/collector-config`（GET/PUT） | 采集运行配置查询/修改 |
 
 ### 3.4 CLI 支持接口
 

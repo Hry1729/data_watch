@@ -19,7 +19,7 @@ writer 是一个基于 asyncio 的单进程、多消费分片入库服务。它�
 
 writer 与 collector 无代码级耦合，二者只通过 Redis Stream 协作。
 
-入口：`writer/main.py:164`（`main()`）。
+入口：`writer/main.py` 的 `main()`。
 
 ### 1.1 运行时解释器：writer 是唯一仍带 GIL 的模块
 
@@ -54,7 +54,7 @@ writer 跑在**普通 CPython 3.14.6（GIL 开启）**上，而不是 collector 
 | **Stream key** | `rt:stream:{device_type}:{group_code}:{shard}`，collector 的输出 = writer 的输入 |
 | **消费组 / consumer** | Redis consumer group + consumer 名，多实例可分摊同一组的消息 |
 | **PEL** | Pending Entries List，已投递未 ACK 的消息列表，是"至少一次"的基础 |
-| **GroupMapping** | `(device_code, group_code)` 的永久映射：超级表、子表、`var_id→列名`；stream config_version 仅作上下文 |
+| **GroupMapping** | `(device_code, group_code)` 的永久映射：超级表、子表、`var_id→列名`；更高 stream config_version 触发一次 reload |
 | **超级表 stable / 子表 child_table** | TDengine 模型：每设备类型一张超级表 `sd{type}`，每设备一张子表（= device_code） |
 | **flush** | 把缓冲行批量写入 TDengine 的动作，由时间或缓冲阈值触发 |
 | **二分降级** | 批写失败且为确定坏数据错误时，二分隔离出坏行的策略 |
@@ -100,8 +100,8 @@ flowchart TD
 
 `writer/main.py`。启动序列：加载 `config/settings.toml` → 用 `DATAWATCH_<DB>_<FIELD>` 环境变量覆盖连接字段 → 校验配置 → 连接 Redis/MySQL → 从 MySQL 发现 Stream 范围 → 按 `consumer_workers` 划分 Stream key → 为每个分片建立独立 MySQL mapper 与 TDengine 连接 → 启动消费循环。
 
-- **stream_keys 动态发现**（`_discover_stream_scopes` `main.py:128`）：查 MySQL 中所有启用且有 TDengine 列的 `(device_type, group_code)` 组合，再对每个组合 × `stream_shard_count` 个分片，拼出全部 `rt:stream:{dt}:{gc}:{shard}` 键。这与 collector 写出的分片键格式严格对齐。
-- **凭据注入**（`_apply_env_overrides` `main.py:106`）：mysql/redis/tdengine 的 host/port/user/database/password 均可由环境变量覆盖；settings.toml 仅作开发期回退与运行参数。
+- **stream_keys 动态发现**（`writer/main.py` 的 `_discover_stream_scopes`）：查 MySQL 中所有启用且有 TDengine 列的 `(device_type, group_code)` 组合，再对每个组合 × `stream_shard_count` 个分片，拼出全部 `rt:stream:{dt}:{gc}:{shard}` 键。这与 collector 写出的分片键格式严格对齐。
+- **凭据注入**（`writer/main.py` 的 `_apply_env_overrides`）：mysql/redis/tdengine 的 host/port/user/database/password 均可由环境变量覆盖；settings.toml 仅作开发期回退与运行参数。
 - 默认 `consumer_workers=4`，实际 worker 数不超过 Stream key 数；多 worker 的 consumer name 自动追加 `-1`、`-2` 等后缀。
 
 #### 5.1.1 手工启动（**仅排障**；正常验收一律走 Agent）
@@ -133,7 +133,7 @@ flowchart TD
 
 ### 5.2 StreamConsumer（消费-入库主循环）
 
-`writer/consumer.py:61`。主循环 `run_loop` (`consumer.py:105`) 每轮依次：
+`writer/consumer.py`（`StreamConsumer`）。主循环 `run_loop` 每轮依次：
 
 1. **补偿失败的 XACK**（`_retry_pending_acks`）——必须早于 drain，避免已落库但 ACK 失败的条目被重新认领重写；
 2. **补偿失败的 XDEL**（`_retry_pending_deletes`）——只清理已终态且已 ACK 的条目，不触发 TDengine 重写；
@@ -146,11 +146,11 @@ flowchart TD
 
 ### 5.3 TDengineWriter（多表批写 + 二分降级）
 
-`writer/tdengine_writer.py:87`。WebSocket（taosws）连接，数据库 `device_data`（KEEP 14d / DURATION 1d）。
+`writer/tdengine_writer.py`（`TDengineWriter`）。WebSocket（taosws）连接，数据库 `device_data`（KEEP 14d / DURATION 1d）。
 
 - **schema 自管**：值超级表 `(ts TIMESTAMP, <列> DOUBLE) TAGS (device_code)`；列缓存 `_col_cache`，按需 `ALTER STABLE ADD COLUMN`。质量码 `0..255` 写入平行窄表 `(ts, var_id BIGINT COMPOSITE KEY, quality TINYINT UNSIGNED)`；Writer 启动时校验复合键和无符号列，不兼容旧 schema 会阻断启动并提示迁移。
-- **多表批写**（`write_multi_table` `tdengine_writer.py:383`）：把跨多个子表的行打包进单条多表 `INSERT`，按 `MAX_SQL_BYTES`（~3MB，TDengine 硬上限约 4MiB）用 next-fit 分块；超大子表再按行切分。
-- **二分降级**（`_write_chunk` `tdengine_writer.py:425`）：一块写失败时——
+- **多表批写**（`TDengineWriter.write_multi_table`）：把跨多个子表的行打包进单条多表 `INSERT`，按 `MAX_SQL_BYTES`（~3MB，TDengine 硬上限约 4MiB）用 next-fit 分块；超大子表再按行切分。
+- **二分降级**（`TDengineWriter._write_chunk`）：一块写失败时——
   - 连接错 / 未连接 / 未知错 → 整块 `RETRY`（绝不二分、绝不进 DLQ）；
   - 确定数据/SQL 错（白名单错误码 `0x0216`/`0x060b`/`0x0219`）→ 二分递归隔离，单行仍失败标 `BAD_DATA`，其余照常 `LANDED`；
   - 深度上限 24 层兜底为 `RETRY`。
@@ -247,7 +247,7 @@ sequenceDiagram
 
 ### 6.2 flush 行级状态分流
 
-`_flush` (`consumer.py:505`) 拿到 `write_multi_table` 的逐块结果后按状态分流：
+`StreamConsumer._flush` 拿到 `write_multi_table` 的逐块结果后按状态分流：
 
 - **LANDED** → 加入待确认集合，同一 Stream 最多 500 个 entry id 合并 XACK，ACK 成功且拓扑确认单组后同批 XDEL；
 - **BAD_DATA / FAILED_INCOMPLETE** → 逐行推入 DLQ（不完整帧附分段证据），**推送成功才 XACK**，失败留 buffer；XDEL 还需单组判定；
@@ -334,7 +334,7 @@ sequenceDiagram
 > 仅记录，供技术债清理阶段评估，本文不处理。
 
 - **单进程边界**：当前为一个 writer 进程内最多 `consumer_workers` 个异步分片。每个分片有独立 MySQL/TDengine 连接，但进程级故障会同时影响全部分片；消费组协议允许后续扩展为多进程/多实例。
-- **永久 mapping 缓存常驻**：mapping 契约要求物理坐标永久不变；新增设备/组首次访问时加载，热缓存发现新 `var_id` 或 Stream 带来更新的 `config_version` 时运行期 reload。直接用 SQL 改库会绕过配置链（不写 `point_storage_mapping`、不递增版本、列名可能带空格），需执行 `data-watch points resync` 校准，见《04-运维部署/问题排查》第 17 节。若永久 mapping 被错误修改，不在 Writer 内原地重排，需按数据治理流程处理。
+- **永久 mapping 缓存常驻**：mapping 契约要求物理坐标永久不变，缓存命中后不因旧 config_version 失效（旧消息仍可解码）；收到更高 config_version 或发现新 `var_id` 时运行期 reload 一次，失败沿用旧映射并记下版本。若永久 mapping 被错误修改，不在 Writer 内原地重排，需按数据治理流程处理。直接 SQL 改库后的自动补齐与人工校准见《04-运维部署/问题排查》第 17 节。
 - **DLQ 只入不出**：无自动重放工具；默认不裁剪并在条目数达到阈值时告警，因此需监控 Redis 容量并制定人工归档/重放流程。若显式配置正数上限，溢出时会 `LTRIM` 淘汰最旧死信。
 - **数据列统一 DOUBLE**：非数值语义（布尔/枚举）以数值落库；STRING 在 collector 侧已被排除出 stream。
 
@@ -342,7 +342,7 @@ sequenceDiagram
 
 - **新增设备类型 / 点位分组**：无需改 writer 代码——在 MySQL 配好 `device_type`、`device_point_group`、`device_variable.td_column_name` 后，writer 启动时会自动发现对应 stream 范围并按需建超级表/列。
 - **调优入库吞吐**：先用压测调整 `consumer_workers`，再评估 `flush_interval_ms` / `batch_count` / `max_buffer_rows`；`stream_shard_count` 必须与 Collector/Ingest 一致。
-- **新增可重试/坏数据错误码**：在 `tdengine_writer.py` 的 `_DATA_ERROR_KEYWORDS`（`tdengine_writer.py:60`）按 TDengine 错误码谨慎增补，务必区分瞬时错误与真坏数据。
+- **新增可重试/坏数据错误码**：在 `tdengine_writer.py` 的 `_DATA_ERROR_KEYWORDS` 按 TDengine 错误码谨慎增补，务必区分瞬时错误与真坏数据。
 - 补充单测参考 `writer/tests/test_consumer_degrade.py`、`test_tdengine_writer.py`。
 
 ---

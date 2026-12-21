@@ -3,16 +3,16 @@
 ![小狐配图：文档入口](images/xiaohu-docs-index-01-map.png)
 
 > DataWatch 是面向自动化码头的工业设备数据采集与监控平台。本目录是项目的权威文档体系，按「总体 → 模块 → 契约 → 运维」组织，便于从整体到细节逐层理解。
-## 当前实现与文档基线（2026-11-10）
+## 当前实现与文档基线（2026-12-21 合并同步）
 
-本次更新对齐到 `eba47567`（2026-11-10，Web 实时 Bool 状态泳道 #38）。上一版基线是 `2f616946`（2026-10-07 21:59，关闭登录容量与驱动签名待办），该基线覆盖的 10 月审计整改见[整改提交与核验记录](06-验证记录/2026-10/2026-10-06-整改提交与核验记录.md)和[综合审查与 Agent 整改执行清单](Data_Watch_综合审查与Agent整改执行清单_6845e80.md)。跨度内按模块分组的提交与 PR 见[2026-11-10 文档对齐记录](06-验证记录/2026-11/2026-11-10-文档对齐记录.md)，精确提交以 `git log --first-parent 2f616946..eba47567` 为准。
+当前代码基线为 `main` 合并结果：`eba47567`（2026-11-10，Web 实时 Bool 状态泳道 #38）以及 `747356ff`（直接 SQL 自动补齐）、`cc1a82f5`（改密 redirect 修复）、`17835cf1`（App 窗口外壳描边与阴影）等。上一版文档基线是 `2f616946`（2026-10-07 21:59，关闭登录容量与驱动签名待办）；更早的 `2a84533`（2026-09-28，中心 Redis 写入恢复和停机排空）及其后的[9 月 29 日运行与性能变更记录](06-验证记录/2026-09/2026-09-29-运行状态与性能改动.md)覆盖本机 TDengine 恢复、桥吊 100 演示数据与页面性能改动。10 月审计整改的逐项提交、独立复核与验收边界见[整改提交与核验记录](06-验证记录/2026-10/2026-10-06-整改提交与核验记录.md)，主清单与销项格式见[综合审查与 Agent 整改执行清单](Data_Watch_综合审查与Agent整改执行清单_6845e80.md)。`2f616946..eba47567` 的提交与 PR 按模块分组见[2026-11-10 文档对齐记录](06-验证记录/2026-11/2026-11-10-文档对齐记录.md)，精确提交以 `git log` 为准。
 
-跨度摘要：
+主要变化：
 
 - **Writer**：TDengine 连接器释放 GIL、SQL 构造复用、分层与执行器计时；按 Stream `config_version` 刷新永久映射，缺映射/非法列名持续时写 `system_log` 告警（见[writer](02-模块设计/writer/README.md)）。
-- **直接改库后的映射校准**：`data-watch points resync --device X [--check]` 与 `GET/POST /api/device-monitor/point/resync`（见[API 契约](03-数据与契约/契约/API契约.md)、[问题排查](04-运维部署/问题排查.md)）。
+- **直接 SQL 自动补齐**：backend 后台任务 `catalog_reconcile` 每 10s 对比 `device_config_digest`，自动补齐派生配置并热加载；也可手动 `data-watch points resync --device X [--check]` 或 `GET/POST /api/device-monitor/point/resync`，验收见[2026-11-09 直接 SQL 自动补齐验收](06-验证记录/2026-11/2026-11-09-直接SQL自动补齐验收.md)（见[API 契约](03-数据与契约/契约/API契约.md)、[问题排查](04-运维部署/问题排查.md)）。
 - **直连只读**：`data-watch plc get` 经 `direct_read/` 短连接读一个 S7 点，不经 Backend、不写平台存储（见[命令与权限参考](02-模块设计/cli/命令与权限参考.md)）。
-- **可靠性与安全**：Edge dead 记录在导出或重放前不删除，operator 本机导出/重放；密码哈希走有界 `run_password_op`；Ingest 镜像改为 free-threaded 3.14t；六批代码审查修复（#14、#22–#27）。
+- **可靠性与安全**：Edge dead 记录在导出或重放前不删除，operator 本机导出/重放；密码哈希走有界 `run_password_op`；Ingest 镜像改为 free-threaded 3.14t；六批代码审查修复（#14、#22–#27）；改密完成后不再被保存的 redirect 拉回改密页（`cc1a82f5`）。
 - **驱动**：五个官方驱动全部独立 Ed25519 签名；Collector 复用宿主已加载的同版本依赖（见[外置驱动包制作指南](02-模块设计/collector/外置驱动包制作指南.md)）。
 - **App / Web**：App 分组侧栏 + 顶栏、面包屑、Ctrl+K 搜索、Bool 状态泳道、日志查询、设置页、圆角窗口与 Pleat W 品牌标志；安装器要求 WebView2 ≥ 111。Web 实时监控 Bool 点位改为状态泳道。
 - **CI**：`.github/workflows/ci.yml` 覆盖 frontend、desktop、CLI（Linux/Windows）、backend、edge、ingest、agent、collector、writer、scripts、OPC DA sidecar 与 Tauri（见[运维部署总览](04-运维部署/README.md)）。
@@ -23,7 +23,7 @@
 - 实时与 Perspective WebSocket 的鉴权、会话和订阅上限以[WebSocket 协议](03-数据与契约/契约/WebSocket协议.md)为准。
 - Collector 有界执行器、Ingest 接纳/裁剪、Writer 多 worker、重试与 DLQ 语义分别记录在对应模块文档；配置默认值以仓库示例配置为最终依据。
 - `dist/`、`build/`、`artifacts/`、`outputs/` 和运行日志不是现行文档；需保留的旧版设计文档进入 `docs/_archive/`，仍需复核的阶段报告进入 `06-验证记录/`，原始输出继续留在 `outputs/` 与 `evidence/`。
-- 9 月的性能、联调、验收报告、10 月的整改核验记录与 11 月的文档对齐记录集中在[验证记录](06-验证记录/README.md)；原始运行产物仍按测试批次留在 `outputs/` 与 `evidence/`。
+- 9 月的性能、联调、验收报告、10 月的整改核验记录与 11 月的文档对齐记录、直接 SQL 自动补齐验收集中在[验证记录](06-验证记录/README.md)；原始运行产物仍按测试批次留在 `outputs/` 与 `evidence/`。
 
 ---
 
@@ -57,8 +57,10 @@
   - [可靠入库与 TDengine 写入](02-模块设计/writer/可靠入库与TDengine写入.md)
 - [edge 边缘运行时](02-模块设计/edge/边缘运行时实现说明.md) — Storage 单写者、SQLite outbox、Uploader、配置快照与本地兜底
 - [ingest 中心汇聚端](02-模块设计/ingest/Central%20Ingest实现说明.md) — 节点认证、会话围栏、Redis 原子接纳与逐项 ACK
+- [shared 共享契约](02-模块设计/shared/StreamEnvelope共享契约.md) — Collector/Ingest/Uploader 共用的 StreamEnvelope 键名、分片与字段
 - [backend 中心后端](02-模块设计/backend/README.md) — TurboAPI、鉴权权限、实时/历史两通道、三数据源
   - [服务分层与实时历史通道](02-模块设计/backend/服务分层与实时历史通道.md)
+  - [分布式节点控制面实现说明](02-模块设计/backend/分布式节点控制面实现说明.md) — 节点注册、审批、设备分配与控制缓存失效
 - [agent 边缘代理](02-模块设计/agent/README.md) — 进程管控、DPAPI 凭据、双根路径、bootstrap
   - [边缘进程编排与凭据](02-模块设计/agent/边缘进程编排与凭据.md)
 - [app 桌面端](02-模块设计/app/README.md) — Tauri+React 运维监控台
@@ -80,6 +82,7 @@
   - [MySQL 结构与字段](03-数据与契约/数据库/MySQL结构与字段.md) — `device_watch` 配置/告警/RBAC/日志
   - [Redis 结构与字段](03-数据与契约/数据库/Redis结构与字段.md) — latest/window/stream/dlq key 与字段
   - [TDengine 结构与字段](03-数据与契约/数据库/TDengine结构与字段.md) — `device_data` 时序库、超级表/子表/列规则
+- [DW-01 确认语义与持久化边界](03-数据与契约/DW-01-确认语义与持久化边界.md) — 中心式与分布式链路 ACK/持久化口径对照（不可互换）
 
 ### 04 运维部署
 - [运维部署总览](04-运维部署/README.md) — 运行环境、开发启动、中心镜像部署、三角色安装包、发版与验收
@@ -87,6 +90,9 @@
 - [三角色安装包验收清单](04-运维部署/三角色安装包验收清单.md) — 安装、角色、断网恢复和端到端验收
 - [Ingest 容量压测](04-运维部署/Ingest容量压测.md) — 稳态吞吐、P99 和上线门禁
 - [问题排查](04-运维部署/问题排查.md) — Web/API/WS/Agent/Collector/Storage/Uploader/Ingest/Writer 常见故障定位
+- [Writer 目标机验证](04-运维部署/Writer目标机验证.md) — 目标机 Writer 更新与三组验证
+- [全流程性能诊断](04-运维部署/全流程性能诊断.md) — 现场采集/入库变慢的只读诊断脚本与用法
+- [安全边界](04-运维部署/安全边界.md) — 信任边界与外置驱动等已知安全限制
 - [CLI 安装与更新](04-运维部署/CLI安装与更新.md) — Windows 离线安装、签名发布、自更新与回滚
 
 ### 05 参考调研
@@ -98,6 +104,7 @@
 - [验证记录索引](06-验证记录/README.md) — 性能、联调、故障与验收的阶段性报告及证据入口
 - [2026-09-29 运行状态与性能改动](06-验证记录/2026-09/2026-09-29-运行状态与性能改动.md) — 上次文档提交后的改动与验证边界
 - [2026-10-06 整改提交与核验记录](06-验证记录/2026-10/2026-10-06-整改提交与核验记录.md) — 10 月审计整改的提交对应、独立复核与验收边界
+- [2026-11-09 直接 SQL 自动补齐验收](06-验证记录/2026-11/2026-11-09-直接SQL自动补齐验收.md) — 隔离库全链路 22/22 与实测时间线
 - [2026-11-10 文档对齐记录](06-验证记录/2026-11/2026-11-10-文档对齐记录.md) — `2f616946..eba47567` 的提交与 PR 按模块分组，及本次同步的文档
 - [桥吊 100 演示脚本](测试/README.md) — 100 ms 模拟采集数据的运行说明
 

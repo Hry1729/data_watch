@@ -363,11 +363,13 @@ class CatalogService:
         ).scalar_one_or_none()
         return {"varSeq": int(max_seq or 0) + 1}
 
-    async def resync_point_storage(self, device_code: str, *, apply: bool, actor: str) -> dict[str, Any]:
+    async def resync_point_storage(
+        self, device_code: str, *, apply: bool, actor: str, auto: bool = False
+    ) -> dict[str, Any]:
         """按 device_variable 校准一台设备的存储映射（见 point_resync 模块说明）。"""
         from app.services.point_resync import resync_point_storage
 
-        return await resync_point_storage(self, device_code, apply=apply, actor=actor)
+        return await resync_point_storage(self, device_code, apply=apply, actor=actor, auto=auto)
 
     async def get_device_summary(self, params: dict[str, Any]) -> dict[str, int]:
         rows = await self._fetch_device_rows()
@@ -2006,6 +2008,108 @@ class CatalogService:
         match = re.search(r"(\d+)$", group_code)
         return int(match.group(1)) if match else 1
 
+    async def _ensure_point_group_for_update(
+        self, *, device_id: int, group_code: str, actor: str
+    ) -> dict[str, Any]:
+        """锁定（不存在则创建）设备的一个测点组：只补组，不分配列。"""
+        target_code = self._normalize_point_group_code(group_code)
+        actor_value = self._truncate_text(actor, 20)
+        row = (
+            await self.session.execute(
+                text(
+                    # 查询设备测点组信息（带行锁）
+                    """
+                    SELECT
+                        id,
+                        group_code,
+                        max_point_count,
+                        active_point_count,
+                        disabled_point_count,
+                        deleted_point_count,
+                        used_column_count,
+                        next_column_index,
+                        status
+                    FROM device_point_group
+                    WHERE device_id = :device_id
+                          AND group_code = :group_code
+                        LIMIT 1
+                        FOR UPDATE
+                    """
+                ),
+                {"device_id": device_id, "group_code": target_code},
+            )
+        ).mappings().first()
+        if row is not None:
+            return {
+                "id": int(row["id"]),
+                "group_code": str(row["group_code"] or target_code).strip().lower(),
+                "max_point_count": int(row["max_point_count"] or 3072),
+                "active_point_count": int(row["active_point_count"] or 0),
+                "disabled_point_count": int(row["disabled_point_count"] or 0),
+                "deleted_point_count": int(row["deleted_point_count"] or 0),
+                "used_column_count": int(row["used_column_count"] or 0),
+                "next_column_index": int(row["next_column_index"] or 1),
+                "status": str(row["status"] or "active"),
+            }
+
+        group_no = self._point_group_no(target_code)
+        result = await self.session.execute(
+            text(
+                # 插入新设备测点组
+                """
+                INSERT INTO device_point_group (
+                    device_id,
+                    group_no,
+                    group_code,
+                    group_name,
+                    max_point_count,
+                    active_point_count,
+                    disabled_point_count,
+                    deleted_point_count,
+                    used_column_count,
+                    next_column_index,
+                    status,
+                    config_version,
+                    create_user,
+                    update_user
+                ) VALUES (
+                    :device_id,
+                    :group_no,
+                    :group_code,
+                    :group_name,
+                    3072,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    'active',
+                    1,
+                    :actor,
+                    :actor
+                )
+                """
+            ),
+            {
+                "device_id": device_id,
+                "group_no": group_no,
+                "group_code": target_code,
+                "group_name": f"第{group_no}组",
+                "actor": actor_value,
+            },
+        )
+        return {
+            "id": int(result.lastrowid or 0),
+            "group_code": target_code,
+            "max_point_count": 3072,
+            "active_point_count": 0,
+            "disabled_point_count": 0,
+            "deleted_point_count": 0,
+            "used_column_count": 0,
+            "next_column_index": 1,
+            "status": "active",
+        }
+
     async def _allocate_point_slot_for_update(
         self,
         *,
@@ -2020,85 +2124,16 @@ class CatalogService:
         type_code = re.sub(r"[^0-9a-z_]", "", str(type_code or "").strip().lower())
 
         while True:
-            row = (
-                await self.session.execute(
-                    text(
-                    # 查询设备测点组信息（带行锁）
-                    """
-                    SELECT
-                        id,
-                        max_point_count,
-                        used_column_count,
-                        next_column_index
-                    FROM device_point_group
-                    WHERE device_id = :device_id
-                          AND group_code = :group_code
-                        LIMIT 1
-                        FOR UPDATE
-                        """
-                    ),
-                    {"device_id": device_id, "group_code": target_code},
-                )
-            ).mappings().first()
-
-            if row is None:
-                group_no = self._point_group_no(target_code)
-                result = await self.session.execute(
-                    text(
-                    # 插入新设备测点组
-                    """
-                    INSERT INTO device_point_group (
-                        device_id,
-                        group_no,
-                        group_code,
-                        group_name,
-                        max_point_count,
-                        active_point_count,
-                            disabled_point_count,
-                            deleted_point_count,
-                            used_column_count,
-                            next_column_index,
-                            status,
-                            config_version,
-                            create_user,
-                            update_user
-                        ) VALUES (
-                            :device_id,
-                            :group_no,
-                            :group_code,
-                            :group_name,
-                            3072,
-                            0,
-                            0,
-                            0,
-                            0,
-                            1,
-                            'active',
-                            1,
-                            :actor,
-                            :actor
-                        )
-                        """
-                    ),
-                    {
-                        "device_id": device_id,
-                        "group_no": group_no,
-                        "group_code": target_code,
-                        "group_name": f"第{group_no}组",
-                        "actor": actor_value,
-                    },
-                )
-                row = {
-                    "id": int(result.lastrowid or 0),
-                    "max_point_count": 3072,
-                    "used_column_count": 0,
-                    "next_column_index": 1,
-                }
+            row = await self._ensure_point_group_for_update(
+                device_id=device_id, group_code=target_code, actor=actor
+            )
 
             max_point_count = int(row["max_point_count"] or 3072)
             next_column_index = int(row["next_column_index"] or 1)
             used_column_count = int(row["used_column_count"] or 0)
-            if used_column_count < max_point_count and next_column_index <= max_point_count:
+            # 列名在设备内跨组唯一：后续组的 next_column_index 会大于单组容量，
+            # 判满只能看 used_column_count，不能拿列号跟容量比较。
+            if used_column_count < max_point_count:
                 candidate = f"{type_code}{next_column_index}" if type_code else f"v{next_column_index:04d}"
                 # 直接改库加的点不会推进 next_column_index；候选列名已被占用就跳过，
                 # 否则会撞 point_storage_mapping 的 (device_code, td_column_name) 唯一键而新增失败。
@@ -2120,7 +2155,6 @@ class CatalogService:
                             """
                             UPDATE device_point_group
                             SET next_column_index = next_column_index + 1,
-                                used_column_count = used_column_count + 1,
                                 update_user = :actor,
                                 update_time = NOW()
                             WHERE id = :group_id

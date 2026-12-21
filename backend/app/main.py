@@ -38,6 +38,7 @@ from app.services.driver_lifecycle import (
     stop_driver_operation_cleanup,
 )
 from app.services.rate_sampler import start_rate_sampler, stop_rate_sampler
+from app.services.catalog_reconcile import start_catalog_reconcile, stop_catalog_reconcile
 from app.services.perspective import get_perspective_session_manager
 
 
@@ -723,6 +724,10 @@ async def lifespan(_: TurboAPI):
         # 启动速率采样器（二期：采集/入库速率与趋势，内存滚动缓冲）
         await start_rate_sampler()
         logger.info("Rate sampler started")
+
+        # 启动设备配置自动校准（直接改库新增设备/点位后补齐分组与永久映射）
+        await start_catalog_reconcile()
+        logger.info("Catalog reconcile started")
         await write_system_log(
             level="INFO",
             log_type="system",
@@ -766,6 +771,10 @@ async def lifespan(_: TurboAPI):
 
         from app.core.password_worker import close_password_worker
         await close_password_worker()
+
+        # 停止设备配置自动校准（须在 Redis 关闭前，校准写入后要广播失效）
+        await stop_catalog_reconcile()
+        logger.info("Catalog reconcile stopped")
 
         # 关闭 Redis 连接
         await close_redis()

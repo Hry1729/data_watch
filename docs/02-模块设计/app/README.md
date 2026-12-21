@@ -143,6 +143,8 @@ flowchart TD
 | 数据采集 | 采集/存储/上行或汇聚/入库监控 | `/collection/*` | agent + 本机 Storage + backend module-monitor |
 | 设备监控 | 通讯/驱动/设备/点位/实时/历史 | `/device/*` | backend device-monitor |
 | 日志 | 系统日志 | `/logs/system` | backend log |
+| 系统管理 | 用户/角色/菜单 | `/system/*` | backend system |
+| — | 设置 | `/settings?tab=` | agent admin config |
 
 页面要点（2026-10 UI 第二至第七轮）：
 
@@ -151,8 +153,8 @@ flowchart TD
 - **实时监控**：数值点位用趋势图，Bool 点位以状态泳道显示（ON 实色段、OFF 底纹，右侧显示当前 ON/OFF）；断线或重连期间只写一条缺测标记断开曲线，不用旧值续采样。
 - **系统日志**：支持“历史日志查询”与 TDengine 服务日志两种视图。
 - 点位管理、历史数据、实时监控的筛选栏保持单行。
-| 系统管理 | 用户/角色/菜单 | `/system/*` | backend system |
-| — | 设置 | `/settings?tab=` | agent admin config |
+
+目录自动刷新：设备管理、点位管理、实时监控与设备选择器对设备/点位目录查询使用共享的 10s 轮询间隔（`DIRECTORY_REFRESH_INTERVAL_MS = 10_000`，定义在 `src/hooks/useBackendQuery.ts`），直接 SQL 新增设备/点位后无需手动刷新页面即可看到；轮询失败时保留上次结果，并在页面显示“刷新失败，显示上次结果”提示（悬停可看错误信息）。
 
 ---
 

@@ -499,8 +499,11 @@ frontend 容器内 nginx 负责：
 |----|----------|------|----------|
 | MySQL `device_watch` 业务表 | 现场交付/数据库管理员 | 设备、点位、协议、映射等完整业务基线及相应增量迁移 | **Backend 启动前**恢复与本次发布匹配的已验证库备份或正式建库交付件 |
 | MySQL 鉴权表 | backend（启用 `AUTH_AUTO_BOOTSTRAP` 时） | 仅鉴权模型的建表/迁移，以及用户、角色、菜单、权限种子 | 已有可连接的 `device_watch` 业务库与首装密码 |
+| MySQL `device_config_digest` | backend（启动时 `CREATE TABLE IF NOT EXISTS`） | 配置自动校准任务的设备配置摘要 | 无需手工建表；backend 的 MySQL 账号需有该库 `CREATE` 权限 |
 | TDengine `device_data` | writer | `CREATE DATABASE IF NOT EXISTS`，首次实际写入时按 MySQL 映射建 `sd*`/`sq*` 超级表、子表及列 | 可从空库开始，但未采集前不保证表已出现 |
 | Redis | 无 schema | latest/window/stream/dlq 运行时产生 | 只需服务可用 |
+
+直接 SQL 新增/修改设备与点位后，backend 后台校准任务每 10s 扫描一次并自动补齐 `device_point_group`、`td_column_name`、`point_storage_mapping` 并递增 `config_version`（多实例用 MySQL `GET_LOCK` 互斥；每轮最多校准 20 台；单设备失败日志 60s 限速，下一轮重试）。2026-11-09 隔离环境实测：SQL 提交→派生配置约 8.7s，→collector 产出首个 Redis 流约 10.3s，writer 已在运行时流→TDengine 行约 0.14s；新增设备类型/分组的新 scope 由 writer 60s 周期发现接入（实测 50.05s）；writer 重启后恢复入库约 1.1s。详见[验证记录](../06-验证记录/2026-11/2026-11-09-直接SQL自动补齐验收.md)。需要立即生效或查看报告时，执行 `data-watch points resync --device <设备编码> --check` 后再去掉 `--check` 执行。
 
 仓库目前只有 `scripts/sql/db1_*`、`db2_*`、`db4_*`、`db5_*`、`db6_*` 等**增量**文件，没有可单独创建全部业务表的完整基线 SQL。不能把空 `device_watch` 库加上 `AUTH_AUTO_BOOTSTRAP=true` 当作完成首装，也不能在未核对现有表结构时把这些增量脚本全部重跑；其中 `db5` 需要支持 `DELIMITER` 的 MySQL 客户端和人工核对。新机应随发布包另行交付经验证的 `device_watch` 备份/基线及其版本记录，先按该交付件恢复，再检查 `device`、`device_type`、`device_variable`、`device_point_group`、`comm_protocol`、`point_storage_mapping` 等当前代码实际查询的表与字段，确认设备和点位映射数量，然后启动 Backend。迁移旧机时还要保留用户/权限、设备配置及必要的日志/告警表。无真实设备配置的空业务库无法让 Collector 或演示脚本产生桥吊 100 数据。
 
@@ -823,6 +826,9 @@ TDengine 默认 `root/taosdata` 必须改掉：`ALTER USER root PASS '<新密码
 ## 相关文档
 
 - [Ingest容量压测](Ingest容量压测.md)
+- [Writer 目标机验证](Writer目标机验证.md)
+- [全流程性能诊断](全流程性能诊断.md)
+- [安全边界](安全边界.md)
 - [系统架构总览](../01-总体设计/系统架构总览.md)
 - [架构决策记录](../01-总体设计/架构决策记录.md)
 - [agent 边缘进程编排与凭据](../02-模块设计/agent/边缘进程编排与凭据.md)
