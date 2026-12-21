@@ -127,6 +127,8 @@ class TaskExecutor:
         # 日志抑制：记录每个设备上次 "not connected" 警告的时间
         self._device_warn_last_time: Dict[str, float] = {}
         self._executor_warn_last_time: Dict[str, float] = {}
+        # 故障位状态机。默认不挂；Collector 启动后指向 FaultEventMonitor。
+        self.fault_observer = None
 
     async def _read_blocks(self, device, blocks) -> Dict[str, Any]:
         """Apply a logical deadline without releasing the device before I/O exits."""
@@ -268,6 +270,7 @@ class TaskExecutor:
                 "parse_ms", (self._clock() - parse_start) * 1000
             )
         self._metrics.increment("points_parsed", len(points))
+        self._observe_faults(device, scan_task, points)
 
         # 写入 Redis（写失败：读已成功，设备保持 ONLINE，但如实计为错误，不谎报成功）
         # 注意：await 会让本任务等待 Redis 写完，写入耗时会计入该任务的采集周期；
@@ -312,6 +315,16 @@ class TaskExecutor:
         )
         self._record_read_summary(task, len(points), elapsed * 1000)
 
+
+    def _observe_faults(self, device, scan_task, points: List[DataPoint]) -> None:
+        """故障事件独立于 rt:latest。观察失败不能拖垮固定采集。"""
+        observer = getattr(self, "fault_observer", None)
+        if observer is None or not points:
+            return
+        try:
+            observer(device, scan_task, points)
+        except Exception:
+            logger.exception("fault observer failed for device %s", getattr(device, "device_id", "?"))
 
     async def _execute_tasks_individually(self, tasks: List[CollectTask]) -> None:
         """逐个任务独立执行（不做合并读取），并保持逐任务的错误计数语义。

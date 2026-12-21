@@ -498,6 +498,7 @@ class DeviceManager:
                 is_storage=var_cfg.is_storage,
                 group_code=var_cfg.group_code,
                 group_config_version=var_cfg.group_config_version,
+                fault_code=getattr(var_cfg, "fault_code", None),
             )
             device.add_variable(variable)
 
@@ -537,6 +538,7 @@ class DeviceManager:
                 is_storage=var_cfg.is_storage,
                 group_code=var_cfg.group_code,
                 group_config_version=var_cfg.group_config_version,
+                fault_code=getattr(var_cfg, "fault_code", None),
             )
             for var_cfg in var_cfgs
         ]

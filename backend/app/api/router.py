@@ -4,6 +4,7 @@ from app.api.routes.auth import router as auth_router
 from app.api.routes.catalog import router as catalog_router
 from app.api.routes.cli_releases import router as cli_releases_router
 from app.api.routes.dashboard import router as dashboard_router
+from app.api.routes.diagnosis import router as diagnosis_router
 from app.api.routes.distributed_nodes import router as distributed_nodes_router
 from app.api.routes.history import router as history_router
 from app.api.routes.log import router as log_router
@@ -24,4 +25,5 @@ api_router.include_router(log_router)
 api_router.include_router(monitor_router)
 api_router.include_router(module_monitor_router)
 api_router.include_router(history_router)
+api_router.include_router(diagnosis_router)
 api_router.include_router(system_manage_router)

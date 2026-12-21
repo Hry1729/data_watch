@@ -29,6 +29,7 @@ class Variable:
     is_storage: bool = True  # 是否存储到TDengine
     group_code: str = "g001"  # 所属点位分组编码
     group_config_version: int = 1  # 所属点位组配置版本
+    fault_code: Optional[str] = None  # 配置了故障码的位才参与独立故障事件
     last_value: Optional[Any] = None
     last_storage_time: Optional[float] = None  # 上次入库时间戳
 

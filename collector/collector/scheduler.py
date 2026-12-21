@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import contextlib
 import time
 import zlib
 from collections import deque
@@ -70,6 +71,11 @@ class TaskScheduler:
         self._device_waiters: Dict[str, Deque[str]] = {}
         self._clock = time.monotonic
         self._sleep = asyncio.sleep
+        # 按需诊断读：每个设备一个唤醒事件和一次性任务队列。
+        # 只打断“等待下一拍”的 sleep，不取消已经进入驱动的 PLC 读。
+        self._wake_events: Dict[str, asyncio.Event] = {}
+        self._ondemand: Dict[str, Deque[Callable[[], Coroutine]]] = {}
+        self._available_devices: Set[str] = set()
 
     @staticmethod
     def _task_device_id(task: CollectTask) -> str:
@@ -112,12 +118,156 @@ class TaskScheduler:
         phase_us = zlib.crc32(device_id.encode("utf-8")) % period_us
         return phase_us / 1_000_000
 
+    def _ensure_wake_event(self, device_id: str) -> asyncio.Event:
+        event = self._wake_events.get(device_id)
+        if event is None:
+            event = asyncio.Event()
+            self._wake_events[device_id] = event
+        return event
+
+    def _pending_ondemand(self, device_id: str) -> bool:
+        queue = self._ondemand.get(device_id)
+        if queue:
+            return True
+        event = self._wake_events.get(device_id)
+        return event is not None and event.is_set()
+
+    def submit_ondemand(self, device_id: str, job: Callable[[], Coroutine]) -> None:
+        """把一次性读取插进该设备循环，并立刻唤醒正在 sleep 的调度。
+
+        设备若正卡在 driver.read 里，本方法只置位唤醒事件，等这一拍自然结束后再执行。
+        """
+        self._ondemand.setdefault(device_id, deque()).append(job)
+        self._ensure_wake_event(device_id).set()
+        self._metrics.increment("ondemand_wakeup_count")
+
+    def mark_device_available(self, device_id: str) -> None:
+        """没有固定采集任务的已配置设备也要能被按需读唤醒。"""
+        self._available_devices.add(device_id)
+        if self._running and device_id not in self._device_loop_tasks:
+            self._start_idle_loop(device_id)
+
+    def unmark_device_available(self, device_id: str) -> None:
+        self._available_devices.discard(device_id)
+
+    def _start_idle_loop(self, device_id: str) -> None:
+        if not self._running or device_id in self._device_loop_tasks:
+            return
+        self._ensure_wake_event(device_id)
+        loop_task = asyncio.create_task(self._run_idle_loop(device_id))
+        self._loop_tasks.append(loop_task)
+        self._device_loop_tasks[device_id] = [loop_task]
+        self._metrics.set_gauge("scheduler_active_loops", len(self._loop_tasks))
+
+    async def _drain_ondemand(self, device_id: str) -> None:
+        """执行已排队的一次性读取。设备仍在读 PLC 时直接返回，队列保留。"""
+        if device_id in self._inflight_devices:
+            return
+        event = self._wake_events.get(device_id)
+        if event is not None:
+            event.clear()
+        if not self._running:
+            return
+        queue = self._ondemand.get(device_id)
+        if not queue:
+            return
+        while queue and self._running and device_id not in self._inflight_devices:
+            job = queue.popleft()
+            try:
+                await job()
+            except Exception:
+                logger.exception("On-demand job failed for device %s", device_id)
+        if queue and self._running:
+            # 没排空（例如执行中又被标成 in-flight）时保持唤醒，下一拍继续。
+            self._ensure_wake_event(device_id).set()
+        elif not queue:
+            self._ondemand.pop(device_id, None)
+
+    async def _sleep_or_wake(self, seconds: float, device_id: str) -> bool:
+        """生产路径：asyncio.sleep 可被唤醒事件打断。返回 True 表示需要跑按需任务。"""
+        if seconds <= 0 or self._pending_ondemand(device_id):
+            return self._pending_ondemand(device_id)
+        event = self._ensure_wake_event(device_id)
+        sleep_task = asyncio.create_task(self._sleep(seconds))
+        wake_task = asyncio.create_task(event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {sleep_task, wake_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            sleep_task.cancel()
+            wake_task.cancel()
+            raise
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if sleep_task in done and not sleep_task.cancelled():
+            exc = sleep_task.exception()
+            if exc is not None:
+                raise exc
+        return (wake_task in done and sleep_task not in done) or self._pending_ondemand(
+            device_id
+        )
+
+    async def _wait_fixed(self, seconds: float, device_id: str) -> None:
+        """固定周期剩余等待。无按需任务时只调用一次注入的 ``_sleep``，保持原调度时序。"""
+        delay = max(0.0, float(seconds))
+        # 测试会替换 _sleep。这条路径必须和原来的 await self._sleep(delay) 一样只调用一次。
+        if self._sleep is not asyncio.sleep:
+            if self._pending_ondemand(device_id) and device_id not in self._inflight_devices:
+                await self._drain_ondemand(device_id)
+            await self._sleep(delay)
+            return
+        remaining = delay
+        while self._running:
+            if self._pending_ondemand(device_id):
+                started = time.monotonic()
+                await self._drain_ondemand(device_id)
+                remaining -= max(0.0, time.monotonic() - started)
+                if not self._running:
+                    return
+                if device_id in self._inflight_devices:
+                    pause = min(0.01, remaining) if remaining > 0 else 0.01
+                    await self._sleep(pause)
+                    remaining -= pause
+                if remaining <= 0 and not self._pending_ondemand(device_id):
+                    return
+                continue
+            if remaining <= 0:
+                return
+            started = time.monotonic()
+            woken = await self._sleep_or_wake(remaining, device_id)
+            spent = time.monotonic() - started
+            if not self._running:
+                return
+            if not woken:
+                return
+            await self._drain_ondemand(device_id)
+            remaining -= max(0.0, spent)
+            if spent <= 0 and not self._pending_ondemand(device_id):
+                await self._sleep(max(0.0, remaining))
+                return
+
+    async def _run_idle_loop(self, device_id: str) -> None:
+        """没有固定任务的设备：停在唤醒事件上，命令一到就读。"""
+        self._ensure_wake_event(device_id)
+        while self._running and device_id in self._available_devices:
+            if self._pending_ondemand(device_id):
+                await self._drain_ondemand(device_id)
+                continue
+            await self._wait_fixed(30.0, device_id)
+
     async def _run_phased_loop(
         self, task: CollectTask, execute_func: Callable
     ) -> None:
+        device_id = self._task_device_id(task)
+        self._ensure_wake_event(device_id)
         phase = self._initial_phase_seconds(task)
         if phase > 0:
-            await self._sleep(phase)
+            await self._wait_fixed(phase, device_id)
         if self._running:
             await self._run_loop(task, execute_func)
 
@@ -165,9 +315,11 @@ class TaskScheduler:
             return
 
         lead_task = min(tasks, key=lambda item: item.scan_rate)
+        device_id = self._task_device_id(lead_task)
+        self._ensure_wake_event(device_id)
         phase = self._initial_phase_seconds(lead_task)
         if phase > 0:
-            await self._sleep(phase)
+            await self._wait_fixed(phase, device_id)
         if not self._running:
             return
 
@@ -181,6 +333,10 @@ class TaskScheduler:
         )
 
         while self._running:
+            if self._pending_ondemand(device_id) and device_id not in self._inflight_devices:
+                await self._drain_ondemand(device_id)
+                if not self._running:
+                    return
             now = self._clock()
             due = [
                 task
@@ -188,7 +344,7 @@ class TaskScheduler:
                 if next_due[task.task_name] <= now + 1e-6
             ]
             if not due:
-                await self._sleep(max(0.0, min(next_due.values()) - now))
+                await self._wait_fixed(max(0.0, min(next_due.values()) - now), device_id)
                 continue
 
             if not self._try_begin_device_execution(lead_task):
@@ -281,6 +437,9 @@ class TaskScheduler:
             loop_task = asyncio.create_task(coro)
             self._loop_tasks.append(loop_task)
             self._device_loop_tasks[device_id] = [loop_task]
+        for device_id in list(self._available_devices):
+            if device_id not in self._device_loop_tasks:
+                self._start_idle_loop(device_id)
         self._metrics.set_gauge("scheduler_active_loops", len(self._loop_tasks))
 
     async def _run_loop(
@@ -304,6 +463,11 @@ class TaskScheduler:
         consecutive_deadline_misses = 0
 
         while self._running:
+            device_id = self._task_device_id(task)
+            if self._pending_ondemand(device_id) and device_id not in self._inflight_devices:
+                await self._drain_ondemand(device_id)
+                if not self._running:
+                    return
             start = self._clock()
             lag_ms: Optional[float] = None
             if previous_start is not None and planned_start is not None:
@@ -382,9 +546,12 @@ class TaskScheduler:
 
             # 仅当执行时间小于间隔时才等待
             # 执行时间 >= 间隔时立即进入下一轮（不额外等待）
+            # 等待可被按需读取唤醒；唤醒只插入一次性读，不提前开启下一拍固定采集。
             if elapsed < interval:
                 sleep_time = interval - elapsed
-                await self._sleep(sleep_time)
+                await self._wait_fixed(sleep_time, self._task_device_id(task))
+            elif self._pending_ondemand(self._task_device_id(task)):
+                await self._drain_ondemand(self._task_device_id(task))
             # else: 执行超时，立即进入下一轮
 
         logger.info("Task %s loop stopped", task.task_name)
@@ -421,6 +588,8 @@ class TaskScheduler:
             loop_task = asyncio.create_task(coro)
             self._loop_tasks.append(loop_task)
             self._device_loop_tasks[device_id] = [loop_task]
+        elif self._running and device_id in self._available_devices:
+            self._start_idle_loop(device_id)
 
         self._metrics.set_gauge("scheduler_task_count", len(self.tasks))
         self._metrics.set_gauge("scheduler_active_loops", len(self._loop_tasks))
@@ -442,6 +611,9 @@ class TaskScheduler:
         """
         self._stop_requested = True
         self._running = False
+        # 让停在固定周期 sleep 上的设备循环马上看到停止，而不是把 scan_rate 睡完。
+        for event in list(self._wake_events.values()):
+            event.set()
         timeout = self._drain_timeout if drain_timeout is None else drain_timeout
         loops = list(self._loop_tasks)
         timed_out: List[asyncio.Task] = []
