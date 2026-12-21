@@ -81,7 +81,7 @@ python -m cli.main commands list
 ## 当前验收基线
 
 - CLI 自动化测试：以 `cli/tests` 实际运行结果为准（历史记录为 98 项通过）；
-- CLI 叶子命令与访问策略：130 对 130（`cli/permissions.py` 的 `COMMAND_POLICY_MAP`，2026-11-10 按 `eba47567` 核对，新增 `plc get` 与 `points resync`），无缺失、无冗余；
+- CLI 叶子命令与访问策略：131 对 131（`cli/permissions.py` 的 `COMMAND_POLICY_MAP`，2026-12-21 合并后核对，含 `plc get`、`plc batch-get` 与 `points resync`），无缺失、无冗余；
 - Windows ZIP：隔离安装、版本、错误 JSON、命令 schema、卸载均已验证；
 - 更新清单：Ed25519 签名、SHA-256 和文件大小均由 CLI 自身验证；
 - Backend 本次 CLI 契约测试：Refresh 与 release 路由 5 项通过。

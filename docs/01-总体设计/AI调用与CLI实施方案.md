@@ -32,7 +32,7 @@ flowchart LR
 | M5 | 已完成 | 稳定机器契约、Token 刷新、重试/分页、Windows 离线包、签名自更新、回滚和 CI 发布 |
 | M4 | 延期 | MCP Server 单独评估，不影响 AI 通过 CLI 使用系统 |
 
-当前实现包含 130 个叶子命令，每个命令都具有且仅具有一条访问策略。命令和参数的机器事实源由 `data-watch commands list` 与 `data-watch commands schema` 提供。
+当前实现包含 131 个叶子命令，每个命令都具有且仅具有一条访问策略。命令和参数的机器事实源由 `data-watch commands list` 与 `data-watch commands schema` 提供。
 
 ## 3. 关键设计决策
 
